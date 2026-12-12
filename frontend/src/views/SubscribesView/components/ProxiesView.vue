@@ -3,21 +3,24 @@ import { ref, computed, inject, h } from 'vue'
 import { VueDraggable } from 'vue-draggable-plus'
 import { useI18n } from 'vue-i18n'
 
-import { ClipboardSetText, FileExists, ReadFile } from '@/bridge'
+import { ClipboardSetText } from '@/bridge'
 import { DraggableOptions } from '@/constant/app'
 import { useBool } from '@/hooks'
 import { useFormDraft } from '@/hooks/useFormDraft'
 import { useNodeGroupsStore, useSubscribesStore } from '@/stores'
+import { nodeEditorReader, type EditorSnapshot } from '@/stores/resourceVersions'
 import {
   buildSingBoxOutbound,
   buildSmartRegExp,
   deepClone,
   DefaultCustomNodeDraft,
   message,
+  modal,
   outboundToCustomNodeDraft,
   sampleID,
   type CustomNodeDraft,
 } from '@/utils'
+import { shareNode, type ShareResult } from '@/utils/nodeShare'
 import {
   extractSubscriptionConfig,
   isSubscriptionEndpoint,
@@ -25,9 +28,13 @@ import {
 } from '@/utils/subscriptionConfig'
 
 import Button from '@/components/Button/index.vue'
+
 import CustomNodeEditor from './CustomNodeEditor.vue'
+import NodeShareDialog from './NodeShareDialog.vue'
 
 interface Props {
+  initialNodeId?: string
+  initialTag?: string
   sub: App.Subscription
 }
 
@@ -40,7 +47,8 @@ const nodeDraft = ref<CustomNodeDraft>(DefaultCustomNodeDraft('socks'))
 const nodeErrorField = ref('')
 const nodeErrorMessage = ref('')
 const loading = ref(false)
-const keywords = ref('')
+const keywords = ref(props.initialTag || '')
+const locating = ref(!!props.initialTag || !!props.initialNodeId)
 const proxyType = ref('')
 const details = ref()
 const allFieldsProxies = ref<any[]>([])
@@ -64,10 +72,16 @@ const filteredProxyTypeOptions = computed(() => {
 
 const filteredProxies = computed(() => {
   const q = keywords.value.trim()
-  const matcher = q ? buildSmartRegExp(q, 'i') : null
+  const matcher = q && !locating.value ? buildSmartRegExp(q, 'i') : null
   return sub.value.proxies.filter((v) => {
     const hitType = proxyType.value ? proxyType.value === v.type : true
-    const hitName = matcher ? matcher.test(v.tag) : true
+    const hitName = locating.value
+      ? props.initialNodeId
+        ? props.initialNodeId === v.id
+        : props.initialTag === v.tag
+      : matcher
+        ? matcher.test(v.tag)
+        : true
     return hitName && hitType
   })
 })
@@ -177,6 +191,7 @@ const handleSave = async () => {
       return entry
     })
     await subscribeStore.editSubscribe(sub.value.id, sub.value, {
+      snapshot,
       content: JSON.stringify(sorted, null, 2),
       assignments: pendingAssignments.value,
     })
@@ -276,13 +291,13 @@ const onEditEnd = async () => {
   }
 }
 
+const readContent = nodeEditorReader(sub.value)
+let snapshot: EditorSnapshot
 let loaded: Promise<void> | undefined
 const initAllFieldsProxies = () => {
   loaded ??= (async () => {
-    const content = await ReadFile(sub.value.path).catch(async (error) => {
-      if (sub.value.proxies.length || (await FileExists(sub.value.path))) throw error
-      return '[]'
-    })
+    snapshot = await readContent()
+    const content = snapshot.raw ?? '[]'
     const extracted = extractSubscriptionConfig(JSON.parse(content))
     allFieldsProxies.value = extracted.outbounds
     if (extracted.importedDns) sub.value.importedDns = extracted.importedDns
@@ -298,6 +313,43 @@ const getProxyByTag = async (tag: string) => {
   const proxy = allFieldsProxies.value.find((v: any) => v.tag === tag)
   if (!proxy) throw 'Proxy Not Found'
   return proxy
+}
+
+const chosen = ref<string[]>([])
+async function openShare(ids: string[]) {
+  try {
+    await initAllFieldsProxies()
+    const raw = new Map<string, Recordable | null>()
+    for (const n of allFieldsProxies.value) raw.set(n.tag, raw.has(n.tag) ? null : n)
+    const byID = new Map<string, App.Subscription['proxies'][number] | null>()
+    const seenTags = new Set<string>()
+    for (const n of sub.value.proxies) {
+      byID.set(n.id, byID.has(n.id) ? null : n)
+      if (seenTags.has(n.tag)) raw.set(n.tag, null)
+      seenTags.add(n.tag)
+    }
+    const results = ids.map((id): ShareResult => {
+      const meta = byID.get(id)
+      const node = meta && raw.get(meta.tag)
+      return node && node.type === meta.type && node._gui_kind === meta.kind
+        ? shareNode(
+            node,
+            !!sub.value.importedDns?.servers.length || !!sub.value.outboundDns?.length,
+          )
+        : { reason: 'metadata' }
+    })
+    modal({
+      title: 'share.title',
+      submit: false,
+      afterDestroy: () => {
+        results.length = 0
+      },
+    })
+      .setContent(NodeShareDialog, { results })
+      .open()
+  } catch {
+    message.error('share.metadata')
+  }
 }
 
 const modalSlots = {
@@ -336,6 +388,7 @@ defineExpose({ modalSlots })
         clearable
         size="small"
         class="flex-1 min-w-160"
+        @update:model-value="locating = false"
       />
       <span class="resource-count-badge">
         {{
@@ -344,18 +397,25 @@ defineExpose({ modalSlots })
             : sub.proxies.length
         }}
       </span>
+      <Button size="small" :disabled="!chosen.length" @click="openShare(chosen)"
+        >{{ t('share.batch') }} ({{ chosen.length }})</Button
+      >
       <Button type="primary" size="small" icon="add" @click="handleAdd">
         {{ t('subscribes.proxies.add') }}
       </Button>
     </div>
 
-    <div v-if="filteredProxies.length === 0" class="flex-1 flex flex-col items-center justify-center gap-8">
+    <div
+      v-if="filteredProxies.length === 0"
+      class="flex-1 flex flex-col items-center justify-center gap-8"
+    >
       <Empty />
       <Button
         v-if="keywords.trim() || proxyType"
         size="small"
         @click="
           () => {
+            locating = false
             keywords = ''
             proxyType = ''
           }
@@ -378,6 +438,15 @@ defineExpose({ modalSlots })
         v-menu="generateMenus(proxy)"
         :title="proxy.tag"
       >
+        <template #title-prefix
+          ><input
+            v-model="chosen"
+            style="appearance: auto; accent-color: var(--primary-color)"
+            type="checkbox"
+            :value="proxy.id"
+            :aria-label="proxy.tag"
+            @click.stop
+        /></template>
         <template #extra>
           <Dropdown align="end">
             <Button
@@ -425,8 +494,20 @@ defineExpose({ modalSlots })
                     }
                   "
                 >
-                  {{ t('common.copy') }}
+                  {{ t('share.json') }}
                 </Button>
+                <Button
+                  type="text"
+                  size="small"
+                  class="justify-start"
+                  @click="
+                    () => {
+                      close()
+                      openShare([proxy.id])
+                    }
+                  "
+                  >{{ t('share.title') }}</Button
+                >
                 <template v-if="manualNodeGroups.length">
                   <Divider size="small">{{ t('nodeGroups.addNode') }}</Divider>
                   <Button

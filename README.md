@@ -9,7 +9,7 @@ GUI.for.SingBox 现在是一个仅面向服务端的 **headless + WebUI** sing-b
 - WebUI 编译产物嵌入 Go 二进制，生产环境不需要单独部署前端服务器。
 - 运行数据默认位于二进制同级的 `data/` 目录。
 
-默认监听地址为 `127.0.0.1:18080`。使用非回环地址时，如果未配置 Token，服务会自动生成 Token 并输出到日志。
+默认监听地址为 `127.0.0.1:18080`。未配置管理 Token 时，服务自动生成凭据，日志仅提示文件路径。
 
 ## 环境要求
 
@@ -66,6 +66,12 @@ WEBUI_TOKEN=replace-with-a-long-random-token \
 ```
 
 升级期间旧的 `--headless` 参数会被安全忽略，但它已不再出现在新部署配置中，因为 WebUI 服务是唯一运行模式。
+
+首次升级到独立登录会话后需重新登录。浏览器不会自动提交旧版保存的 Token。请先确认能读取管理凭据。Linux 上每个数据目录只允许一个管理服务实例。
+
+节点体检、分享链接、隔离测速、会话管理、后台操作和核心升级见[操作与恢复指南](docs/features/inspection-probes-and-maintenance.md)。隔离测速默认关闭，需在服务端登记测试目标。
+
+按节点名称批量创建动态组、更新所选订阅、失败重试和变化检测见[地区节点组与多选订阅更新](docs/features/region-groups-and-subscription-batches.md)。
 
 节点收藏、连接筛选、分流和 DNS 诊断、订阅用量刷新，以及 ZIP 和 WebDAV 备份的操作说明见[功能指南](docs/features/karing-adoption.md)。
 

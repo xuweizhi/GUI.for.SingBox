@@ -153,3 +153,151 @@ export const Upload = (
 ) => invokeBridge<HTTPResult>('Upload', [arg1, arg2, arg3, arg4, arg5, arg6])
 export const WriteFile = (arg1: string, arg2: string, arg3: Record<string, any>) =>
   flagResult('WriteFile', [arg1, arg2, arg3])
+
+export const CommitSubscriptionBatch = async (
+  request: import('@/utils/subscriptionBatch').BatchRequest,
+): Promise<import('@/utils/subscriptionBatch').BatchResponse> => {
+  const method = 'CommitSubscriptionBatch'
+  const args = [request]
+  if (new TextEncoder().encode(JSON.stringify({ method, args })).byteLength > 16 * 1024 * 1024)
+    return { ok: false, code: 'oversize' }
+  return invokeBridge(method, args)
+}
+
+export const SubscriptionProbeTargets = (
+  pid: number,
+  profile: string,
+  versions: Record<string, string>,
+) =>
+  invokeBridge<{ names: string[]; skipped: number; unavailable: number }>(
+    'SubscriptionProbeTargets',
+    [{ pid, profile, versions }],
+  )
+
+export type WebSession = {
+  id: string
+  created: number
+  seen: number
+  expires: number
+  current: boolean
+}
+export const ListWebSessions = () => invokeBridge<WebSession[]>('ListWebSessions')
+export const RevokeWebSession = (id: string) => invokeBridge<WebSession[]>('RevokeWebSession', [id])
+export const RevokeOtherWebSessions = () => invokeBridge<WebSession[]>('RevokeOtherWebSessions')
+export const GetRuntimeStatus = () =>
+  invokeBridge<{ running: boolean; worker: boolean; recovery: boolean; recoveredUpgrade: boolean }>(
+    'GetRuntimeStatus',
+  )
+export type Operation = {
+  id: string
+  kind: 'nodeProbe' | 'scheduledSubscription' | 'coreUpgrade'
+  state: string
+  phase: string
+  revision: number
+  startedAt: number
+  finishedAt?: number
+  completed?: number
+  total?: number
+  failed?: number
+  cancellable: boolean
+  resultCode?: string
+}
+export const ListOperations = () =>
+  invokeBridge<{ instance: string; revision: number; items: Operation[] }>('ListOperations')
+export const CancelOperation = (id: string) => invokeBridge<string>('CancelOperation', [id])
+export const GetOperation = (id: string) => invokeBridge<Operation>('GetOperation', [id])
+
+export type ProbeKind = 'connect' | 'udp' | 'download'
+export type ProbeOptions = {
+  targets: ({ id: string; label: string } & Partial<Record<ProbeKind, string>>)[]
+  runtimeRevision?: string
+  chain?: string[]
+  defaultBytes: number
+  maxBytes: number
+}
+export type ProbeResult = {
+  runtimeRevision: string
+  proxy: string
+  chain: string[]
+  target: string
+  checkedAt: number
+  metrics: {
+    kind: ProbeKind
+    state: string
+    reason?: string
+    bytes?: number
+    bytesPerSecond?: number
+    elapsedMs: number
+    firstByteMs?: number
+    attempts?: number
+    replies?: number
+  }[]
+}
+export const GetProbeOptions = (proxy: string) =>
+  invokeBridge<ProbeOptions>('GetProbeOptions', [proxy])
+export const StartNodeProbe = (input: {
+  requestId: string
+  proxy: string
+  targetSetId: string
+  runtimeRevision: string
+  tests: ProbeKind[]
+  maxBytes: number
+}) => invokeBridge<string>('StartNodeProbe', [input])
+export const GetNodeProbeResult = (id: string) =>
+  invokeBridge<ProbeResult | null>('GetNodeProbeResult', [id])
+
+export interface CoreRelease {
+  version: string
+  sha: string
+  name: string
+  uploader: string
+}
+export interface CoreImage {
+  id: string
+  version: string
+  digest: string
+}
+export interface UpgradeStatus {
+  recovery?: {
+    phase: string
+    originalPid: number
+    oldDigest: string
+    newDigest: string
+    filesRestored: boolean
+    restartRequired: boolean
+  }
+  branch: string
+  expected: string
+  version: string
+  candidate: CoreImage
+  previous: CoreImage
+  running: boolean
+  pid: number
+  hasConfig: boolean
+  blocked?: string
+  result?: {
+    phase: string
+    pid: number
+    filesRestored: boolean
+    coreRestarted: boolean
+    restartRequired: boolean
+    at: number
+  }
+}
+export type UpgradeAction = 'PrepareCoreUpgrade' | 'ApplyCoreUpgrade' | 'RollbackCoreUpgrade'
+export const GetCoreRelease = (branch: string, proxy: string) =>
+  invokeBridge<CoreRelease>('GetCoreRelease', [{ branch, proxy }])
+export const GetCoreUpgradeStatus = (branch: string) =>
+  invokeBridge<UpgradeStatus>('GetCoreUpgradeStatus', [{ branch }])
+export const startUpgrade = (
+  method: UpgradeAction,
+  params: {
+    branch: string
+    requestId: string
+    expected: string
+    candidateId?: string
+    release?: CoreRelease
+    proxy?: string
+    confirmed?: boolean
+  },
+) => invokeBridge<string>(method, [params])

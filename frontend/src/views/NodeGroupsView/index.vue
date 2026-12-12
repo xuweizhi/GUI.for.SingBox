@@ -11,6 +11,10 @@ import ResourceActions from '@/components/_common/ResourceActions.vue'
 import ResourcePageShell from '@/components/_common/ResourcePageShell.vue'
 
 import NodeGroupForm from './components/NodeGroupForm.vue'
+import RegionGroupWizard from './components/RegionGroupWizard.vue'
+
+const openRegions = () =>
+  modal({ title: 'regions.title', size: 'lg' }).setContent(RegionGroupWizard).open()
 
 const { t } = useI18n()
 const nodeGroupsStore = useNodeGroupsStore()
@@ -107,12 +111,14 @@ const actions = (group: App.NodeGroup) => [
     :count="groupCards.length"
     :total="nodeGroupsStore.nodeGroups.length"
   >
+    <Button @click="openRegions">{{ t('regions.title') }}</Button>
     <Button type="primary" icon="add" @click="openForm()">{{ t('common.add') }}</Button>
   </ResourcePageShell>
   <div v-if="!nodeGroupsStore.nodeGroups.length" class="grid-list-empty">
     <Empty description="nodeGroups.empty">
       <template #description>
         <div class="text-12 text-muted mt-8">{{ t('nodeGroups.empty') }}</div>
+        <Button class="mt-12 mr-8" @click="openRegions">{{ t('regions.title') }}</Button>
         <Button type="primary" icon="add" class="mt-12" @click="openForm()">{{
           t('common.add')
         }}</Button>

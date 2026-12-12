@@ -373,7 +373,8 @@ func requestDNSProbe(ctx context.Context, addr, secret, domain, queryType string
 	return result, nil
 }
 
-func probeDNS(req dnsProbeRequest) (result dnsProbeResult) {
+func probeDNS(req dnsProbeRequest) dnsProbeResult { return probeDNSContext(context.Background(), req) }
+func probeDNSContext(parent context.Context, req dnsProbeRequest) (result dnsProbeResult) {
 	if req.Branch != "main" && req.Branch != "alpha" {
 		return dnsProbeResult{Error: "invalid core branch"}
 	}
@@ -396,7 +397,7 @@ func probeDNS(req dnsProbeRequest) (result dnsProbeResult) {
 	if err != nil {
 		return dnsProbeResult{Error: err.Error()}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	result, err = runDNSProbe(ctx, resolvePath(headlessCoreWorkingDirectory+"/"+headlessCoreFileName(req.Branch)), conf, secret, req.Domain, req.QueryType)
 	if err != nil {

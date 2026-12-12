@@ -4,7 +4,10 @@ import { computed, ref } from 'vue'
 
 import NodeDiagnosticsPanel from '@/views/NetCheckView/components/NodeDiagnosticsPanel.vue'
 
-vi.mock('@/bridge/browser/shared/webui',()=>({invokeBridge:vi.fn()}))
+vi.mock('@/bridge/browser/shared/webui', () => ({ invokeBridge: vi.fn() }))
+vi.mock('@/views/NetCheckView/components/NodeProbePanel.vue', () => ({
+  default: { template: '<div class="probe-panel"/>' },
+}))
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({ t: (key: string) => key }),
 }))

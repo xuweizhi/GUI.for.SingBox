@@ -15,6 +15,8 @@ vi.mock('vue-i18n', async (importOriginal) => ({
 }))
 
 import { ReadFile, WriteFile } from '@/bridge'
+import { SubscribesFilePath } from '@/constant/app'
+import { revisionOf } from '@/stores/resourceVersions'
 import { useSubscribesStore } from '@/stores/subscribes'
 import { message } from '@/utils'
 import ProxiesEditor from '@/views/SubscribesView/components/ProxiesEditor.vue'
@@ -31,6 +33,10 @@ const endpoint = {
   mtu: 1420,
 }
 
+function committedCache(path: string) {
+  const call = vi.mocked(WriteFile).mock.calls.find(([name]) => name === SubscribesFilePath)!
+  return call[2]!.Related!.find((file) => file.path === path)!.content
+}
 const mountEditor = (sub: App.Subscription) =>
   mount(ProxiesEditor, {
     props: { sub },
@@ -90,8 +96,8 @@ describe('subscription raw endpoint editor', () => {
     value.endpoints[0].private_key = 'new-key'
     await editor.setValue(JSON.stringify(value))
     await saveEditor(wrapper)
-    const call = vi.mocked(WriteFile).mock.calls.find(([path]) => path === sub.path)!
-    expect(JSON.parse(call[1])[0].private_key).toBe('new-key')
+    const call = committedCache(sub.path)
+    expect(JSON.parse(call)[0].private_key).toBe('new-key')
     wrapper.unmount()
     expect(store.subscribes[0]!.lastDiff?.version).not.toBe('installed')
   })
@@ -124,8 +130,8 @@ describe('subscription raw endpoint editor', () => {
     })
     expect(WriteFile).not.toHaveBeenCalled()
     await saveEditor(w)
-    const written = vi.mocked(WriteFile).mock.calls.find(([path]) => path === sub.path)!
-    expect(JSON.parse(written[1])[0]).toMatchObject({
+    const written = committedCache(sub.path)
+    expect(JSON.parse(written)[0]).toMatchObject({
       _gui_kind: 'endpoint',
       tag: 'device',
       type: 'tailscale',
@@ -154,14 +160,14 @@ describe('subscription raw endpoint editor', () => {
     await editor.setValue(JSON.stringify(value))
     await saveEditor(wrapper)
 
-    const call = vi.mocked(WriteFile).mock.calls.find(([path]) => path === sub.path)!
-    const saved = JSON.parse(call[1])
+    const call = committedCache(sub.path)
+    const saved = JSON.parse(call)
     expect(saved).toEqual([{ ...endpoint, private_key: 'new-key', tag: 'Renamed WG' }])
     expect(store.subscribes[0]!.proxies).toEqual([
       { id: 'stable', tag: 'Renamed WG', type: 'wireguard', kind: 'endpoint' },
     ])
     expect(store.subscribes[0]!.importedDns).toEqual(sub.importedDns)
-    vi.mocked(ReadFile).mockResolvedValue(call[1])
+    vi.mocked(ReadFile).mockResolvedValue(call)
     const reloaded = mountEditor(store.subscribes[0]!)
     await flushPromises()
     const reloadedValue = JSON.parse(reloaded.get('textarea').element.value)
@@ -175,7 +181,7 @@ describe('subscription raw endpoint editor', () => {
     reloaded.unmount()
   })
   it.each([false, true])(
-    'restores the cache after metadata save failure and reports rollback failure: %s',
+    'reports transaction failure without a second rollback from the editor: %s',
     async (rollbackFails) => {
       const store = useSubscribesStore()
       const sub = {
@@ -186,11 +192,10 @@ describe('subscription raw endpoint editor', () => {
       store.subscribes = [sub]
       const previousContent = JSON.stringify([endpoint])
       vi.mocked(ReadFile).mockResolvedValue(previousContent)
-      // Commit the cache, fail metadata, then restore both snapshots.
-      vi.mocked(WriteFile)
-        .mockResolvedValueOnce('')
-        .mockRejectedValueOnce(new Error('metadata write failed'))
-        .mockResolvedValueOnce('')
+      const failure = rollbackFails
+        ? 'metadata write failed; restore file: rollback denied'
+        : 'metadata write failed'
+      vi.mocked(WriteFile).mockRejectedValueOnce(new Error(failure))
       const error = vi.spyOn(message, 'error').mockImplementation(() => undefined as never)
       const log = vi.spyOn(console, 'log').mockImplementation(() => {})
       const wrapper = mountEditor(sub)
@@ -200,15 +205,17 @@ describe('subscription raw endpoint editor', () => {
         const value = JSON.parse(editor.element.value)
         value.endpoints[0].tag = 'Changed'
         await editor.setValue(JSON.stringify(value))
-        if (rollbackFails) vi.mocked(WriteFile).mockRejectedValueOnce(new Error('rollback denied'))
         await saveEditor(wrapper)
-        expect(WriteFile).toHaveBeenLastCalledWith(sub.path, previousContent)
-        expect(store.subscribes[0]!.proxies[0]!.tag).toBe('WG')
-        expect(error).toHaveBeenCalledWith(
-          rollbackFails
-            ? `Failed to save configuration (metadata write failed). Failed to restore original files: ${sub.path}: rollback denied`
-            : 'metadata write failed',
+        expect(WriteFile).toHaveBeenCalledTimes(1)
+        expect(WriteFile).toHaveBeenCalledWith(
+          SubscribesFilePath,
+          expect.any(String),
+          expect.objectContaining({
+            ExpectedRevisions: { [sub.path]: revisionOf(previousContent) },
+          }),
         )
+        expect(store.subscribes[0]!.proxies[0]!.tag).toBe('WG')
+        expect(error).toHaveBeenCalledWith(failure)
       } finally {
         error.mockRestore()
         log.mockRestore()
@@ -217,3 +224,40 @@ describe('subscription raw endpoint editor', () => {
     },
   )
 })
+
+it.each(['target', undefined])(
+  'locates a node with brackets in tag (id=%s)',
+  async (initialNodeId) => {
+    setActivePinia(createPinia())
+    const { default: ProxiesView } = await import('../ProxiesView.vue')
+    const tag = 'HK (01)'
+    const sub = {
+      ...useSubscribesStore().getSubscribeTemplate('s'),
+      proxies: [
+        { id: 'target', type: 'trojan', tag },
+        { id: 'wrong', type: 'trojan', tag: 'HK 01' },
+      ],
+    }
+    const vm = mount(ProxiesView, {
+      props: { sub, initialNodeId, initialTag: tag },
+      global: {
+        provide: { submit: vi.fn(), cancel: vi.fn() },
+        stubs: {
+          Button: true,
+          Modal: true,
+          Input: true,
+          Card: true,
+          Select: true,
+          Empty: true,
+          Dropdown: true,
+          VirtualList: true,
+          Divider: true,
+        },
+      },
+    })
+    expect(
+      (vm.vm.$ as any).setupState.filteredProxies.map((item: { id: string }) => item.id),
+    ).toEqual(['target'])
+    vm.unmount()
+  },
+)

@@ -53,8 +53,8 @@ func TestBackupMigrationRestoresReferencesAndKeepsRuntime(t *testing.T) {
 		"user.yaml":           "kernel: {profile: profile}\n",
 	}
 	backupFixture(t, src, files)
-	backupFixture(t, src, map[string]string{"webui-token": "source-secret", "sing-box/config.json": "source runtime", ".backups/enabled": "on"})
-	backupFixture(t, dst, map[string]string{"webui-token": "destination-secret", "sing-box/config.json": "destination runtime", "subscribes/obsolete.json": "old", "plugins.yaml": "- id: outdated"})
+	backupFixture(t, src, map[string]string{"webui-token": "source-secret", "sing-box/config.json": "source runtime", ".backups/enabled": "on", ".webui.lock": "fixture pid", ".core-upgrade/main/previous.json": "private", ".core-upgrade/pending.json": "confidential", ".core-apply/pending.json": "confidential"})
+	backupFixture(t, dst, map[string]string{"webui-token": "destination-secret", "sing-box/config.json": "destination runtime", "subscribes/obsolete.json": "old", "plugins.yaml": "- id: outdated", ".webui.lock": "destination pid", ".core-upgrade/main/previous.json": "local version"})
 	stage := t.TempDir()
 	preview, err := stageBackup(backupTestArchive(t, src), stage)
 	if err != nil {
@@ -72,13 +72,13 @@ func TestBackupMigrationRestoresReferencesAndKeepsRuntime(t *testing.T) {
 			t.Errorf("restored %s: %v", name, err)
 		}
 	}
-	for name, want := range map[string]string{"webui-token": "destination-secret", "sing-box/config.json": "destination runtime"} {
+	for name, want := range map[string]string{"webui-token": "destination-secret", "sing-box/config.json": "destination runtime", ".webui.lock": "destination pid", ".core-upgrade/main/previous.json": "local version"} {
 		b, _ := os.ReadFile(filepath.Join(dst, name))
 		if string(b) != want {
 			t.Errorf("%s overwritten", name)
 		}
 	}
-	for _, name := range []string{"plugins.yaml", "subscribes/obsolete.json", ".backups/enabled"} {
+	for _, name := range []string{"plugins.yaml", "subscribes/obsolete.json", ".backups/enabled", ".core-upgrade/pending.json", ".core-apply/pending.json"} {
 		if _, err := os.Stat(filepath.Join(dst, name)); !os.IsNotExist(err) {
 			t.Errorf("unexpected %s", name)
 		}
@@ -273,11 +273,11 @@ func TestBackupHTTPRestoresTemporaryInstance(t *testing.T) {
 func TestBackupSkipsTransientTempFiles(t *testing.T) {
 	root := t.TempDir()
 	backupFixture(t, root, map[string]string{
-		"profiles.yaml":                         "- id: p1\n  outbounds: []\n  dns: {rules: []}\n  route: {rules: []}\n",
-		"subscribes/sub.json":                   `[{"tag":"HK","type":"socks"}]`,
-		"subscribes/.sub.json.download-12345":   "partial",
-		"rulesets/.rs.srs.tmp-67890":            "partial",
-		"rulesets/rs.json":                      `{"version":3,"rules":[]}`,
+		"profiles.yaml":                       "- id: p1\n  outbounds: []\n  dns: {rules: []}\n  route: {rules: []}\n",
+		"subscribes/sub.json":                 `[{"tag":"HK","type":"socks"}]`,
+		"subscribes/.sub.json.download-12345": "partial",
+		"rulesets/.rs.srs.tmp-67890":          "partial",
+		"rulesets/rs.json":                    `{"version":3,"rules":[]}`,
 	})
 	archive := backupTestArchive(t, root)
 	preview, err := stageBackup(archive, t.TempDir())

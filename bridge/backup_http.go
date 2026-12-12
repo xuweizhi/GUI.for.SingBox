@@ -314,6 +314,9 @@ func snapshotPortableData(root string, out io.Writer) error {
 func (a *App) restorePortableData(root, stage string) error {
 	backupRPCMu.Lock()
 	defer backupRPCMu.Unlock()
+	if err := checkCoreRecovery(); err != nil {
+		return err
+	}
 	worker := a.taskWorker()
 	// Drain already scheduled runs before installing a different set of tasks.
 	worker.reloadMu.Lock()
@@ -326,8 +329,13 @@ func (a *App) restorePortableData(root, stage string) error {
 	if scheduler != nil {
 		<-scheduler.Stop().Done()
 	}
-	dataMutationMu.Lock()
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	if err := checkCoreRecovery(); err != nil {
+		return err
+	}
 	a.StopScheduledTaskWorker()
+	dataMutationMu.Lock()
 	defer dataMutationMu.Unlock()
 	if err := installBackup(root, stage, a.StartScheduledTaskWorker); err != nil {
 		// The install rolled files back. Reinitialize the previous scheduler

@@ -1,5 +1,7 @@
 import { ref } from 'vue'
 
+import { GetRuntimeStatus } from '@/bridge/browser/go/bridge/App'
+
 import { IsStartup } from '@/bridge'
 import * as Stores from '@/stores'
 import { message } from '@/utils'
@@ -9,6 +11,7 @@ export const useAppBootstrap = () => {
   const percent = ref(0)
   const hasError = ref(false)
   const initialized = ref(false)
+  const recovery = ref(false)
 
   const envStore = Stores.useEnvStore()
   const appSettings = Stores.useAppSettingsStore()
@@ -30,6 +33,8 @@ export const useAppBootstrap = () => {
     ++session
     initialized.value = false
     loading.value = false
+    recovery.value = false
+    subscribesStore.stopSession()
     scheduledTasksStore.stopSession()
     kernelApiStore.detachCore()
   }
@@ -43,6 +48,15 @@ export const useAppBootstrap = () => {
     percent.value = 0
 
     try {
+      // Resource setup can migrate files and the scheduler reload mutates state.
+      // Do neither until we know no recovery journal is pending.
+      const status = await GetRuntimeStatus()
+      if (revision !== session) return false
+      if (status.recovery) {
+        recovery.value = true
+        initialized.value = true
+        return true
+      }
       await envStore.setupEnv()
 
       if (revision !== session) return false
@@ -84,7 +98,17 @@ export const useAppBootstrap = () => {
       initialized.value = true
       return true
     } catch (error) {
-      if (revision === session) showError(error)
+      if (revision !== session) return false
+      // A switch could have begun while resources were being read.
+      const status = await GetRuntimeStatus().catch(() => undefined)
+      if (revision !== session) return false
+      if (status?.recovery) {
+        scheduledTasksStore.stopSession()
+        recovery.value = true
+        initialized.value = true
+        return true
+      }
+      showError(error)
       return false
     } finally {
       if (revision === session) loading.value = false
@@ -96,6 +120,7 @@ export const useAppBootstrap = () => {
     percent,
     hasError,
     initialized,
+    recovery,
     initialize,
     reset,
   }

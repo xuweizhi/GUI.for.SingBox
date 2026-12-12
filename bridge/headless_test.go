@@ -13,26 +13,30 @@ import (
 	"time"
 )
 
-func TestHeadlessAuthAuthorizeAcceptsCookieBeforeQueryToken(t *testing.T) {
-	auth := &headlessAuth{token: "webui-token"}
-	req := httptest.NewRequest(
-		http.MethodGet,
-		"/__webui/core/ws/127.0.0.1:20123/traffic?token=core-secret",
-		nil,
-	)
-	req.AddCookie(&http.Cookie{
-		Name:  webUITokenCookie,
-		Value: "webui-token",
-	})
-
-	recorder := httptest.NewRecorder()
-	if ok := auth.authorize(recorder, req); !ok {
-		t.Fatal("expected request with valid cookie to be authorized")
+func testLogin(t *testing.T, auth *headlessAuth) *http.Cookie {
+	t.Helper()
+	raw, _ := json.Marshal(sessionRequest{Token: auth.token})
+	r := httptest.NewRequest("POST", webUISessionEndpoint, strings.NewReader(string(raw)))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	auth.handleSession(w, r)
+	cookies := w.Result().Cookies()
+	if w.Code != 204 || len(cookies) != 1 || cookies[0].Name != sessionCookie || cookies[0].Value == auth.token || !cookies[0].HttpOnly {
+		t.Fatal("bad login")
 	}
-
-	cookies := recorder.Result().Cookies()
-	if len(cookies) == 0 || cookies[0].Name != webUITokenCookie || cookies[0].Value != "webui-token" {
-		t.Fatal("expected authorization to refresh the webui auth cookie")
+	return cookies[0]
+}
+func TestSessionRejectsLegacyCookie(t *testing.T) {
+	auth := &headlessAuth{token: "old"}
+	r := httptest.NewRequest("GET", webUISessionEndpoint, nil)
+	r.AddCookie(&http.Cookie{Name: webUITokenCookie, Value: auth.token})
+	if auth.authorize(httptest.NewRecorder(), r) {
+		t.Fatal("legacy cookie accepted")
+	}
+	r.AddCookie(testLogin(t, auth))
+	w := httptest.NewRecorder()
+	if !auth.authorize(w, r) || len(w.Result().Cookies()) != 0 {
+		t.Fatal("expected cookie authorization without rotation")
 	}
 }
 
@@ -81,7 +85,7 @@ func TestHeadlessSessionLogoutExpiresCookie(t *testing.T) {
 	auth.handleSession(recorder, req)
 
 	cookies := recorder.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Name != webUITokenCookie || cookies[0].MaxAge >= 0 {
+	if len(cookies) != 1 || cookies[0].Name != sessionCookie || cookies[0].MaxAge >= 0 {
 		t.Fatalf("expected an expired WebUI session cookie, got %+v", cookies)
 	}
 }
@@ -299,7 +303,7 @@ func TestCoreProxyForwardsControllerAuthorizationOnly(t *testing.T) {
 	handler := auth.wrap(http.HandlerFunc(NewApp().handleCoreProxy))
 	for _, authorization := range []string{"Bearer core-secret", "Bearer webui-secret"} {
 		req := httptest.NewRequest("GET", webUICoreEndpoint+strings.TrimPrefix(controller.URL, "http://")+"/configs", nil)
-		req.AddCookie(&http.Cookie{Name: webUITokenCookie, Value: auth.token})
+		req.AddCookie(testLogin(t, auth))
 		req.Header.Set("Authorization", authorization)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, req)
@@ -353,7 +357,7 @@ func TestCoreProxyEnforcesSameOriginAndStripsCORSHeaders(t *testing.T) {
 	crossReq.Host = "127.0.0.1:18080"
 	crossReq.Header.Set("Origin", "https://evil.example")
 	crossReq.Header.Set("Sec-Fetch-Site", "cross-site")
-	crossReq.AddCookie(&http.Cookie{Name: webUITokenCookie, Value: auth.token})
+	crossReq.AddCookie(testLogin(t, auth))
 	crossRec := httptest.NewRecorder()
 	handler.ServeHTTP(crossRec, crossReq)
 	if crossRec.Code != http.StatusForbidden {
@@ -364,7 +368,7 @@ func TestCoreProxyEnforcesSameOriginAndStripsCORSHeaders(t *testing.T) {
 	sameReq := httptest.NewRequest(http.MethodGet, webUICoreEndpoint+host+"/configs", nil)
 	sameReq.Host = "127.0.0.1:18080"
 	sameReq.Header.Set("Origin", "http://127.0.0.1:18080")
-	sameReq.AddCookie(&http.Cookie{Name: webUITokenCookie, Value: auth.token})
+	sameReq.AddCookie(testLogin(t, auth))
 	sameRec := httptest.NewRecorder()
 	handler.ServeHTTP(sameRec, sameReq)
 	if sameRec.Code != http.StatusOK {

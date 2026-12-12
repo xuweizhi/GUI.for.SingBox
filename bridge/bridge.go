@@ -65,6 +65,11 @@ func (a *App) RestartApp() FlagResult {
 	args := append([]string{exePath}, Env.Args...)
 	go func() {
 		time.Sleep(200 * time.Millisecond)
+		a.maintenance.Lock()
+		defer a.maintenance.Unlock()
+		if checkCoreRecovery() != nil {
+			return
+		}
 		a.StopScheduledTaskWorker()
 		if err := restartCurrentProcess(exePath, args, os.Environ()); err != nil {
 			log.Printf("Failed to restart application: %v", err)

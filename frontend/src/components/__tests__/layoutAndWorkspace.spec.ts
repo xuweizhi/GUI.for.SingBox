@@ -522,6 +522,7 @@ describe('layout and workspace interactions', () => {
         stubs: {
           Icon: true,
           AppearancePopover: true,
+          OperationsDrawer: true,
           RouterView: true,
           RouterLink: {
             props: ['to'],

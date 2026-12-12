@@ -1,5 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { EditorView } from 'codemirror'
+import { createPinia } from 'pinia'
 import { afterEach, expect, it, vi } from 'vitest'
 const editSubscribe = vi.hoisted(() => vi.fn())
 vi.mock('@/stores', () => ({
@@ -68,8 +69,9 @@ it.each([100, 350])(
         } as any,
       },
       global: {
+        plugins: [createPinia()],
         components: { CodeEditor },
-        stubs: { Button: true },
+        stubs: { Button: true, Icon: true },
         provide: { cancel: vi.fn(), submit: vi.fn() },
       },
     })

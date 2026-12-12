@@ -21,6 +21,7 @@ type exitProbeRequest struct {
 	Family int    `json:"family"`
 }
 type exitProbeResult struct {
+	Revision  string   `json:"runtimeRevision,omitempty"`
 	IP        string   `json:"ip,omitempty"`
 	Country   string   `json:"country,omitempty"`
 	Region    string   `json:"region,omitempty"`
@@ -138,7 +139,10 @@ func exitClient(addr, password string) *http.Client {
 	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}, CheckRedirect: noExitRedirect, Timeout: 8 * time.Second}
 }
 
-func (a *App) probeExit(request exitProbeRequest) (result exitProbeResult) {
+func (a *App) probeExit(request exitProbeRequest) exitProbeResult {
+	return a.probeExitContext(context.Background(), request)
+}
+func (a *App) probeExitContext(parent context.Context, request exitProbeRequest) (result exitProbeResult) {
 	fail := func(reason string) exitProbeResult {
 		return exitProbeResult{Error: reason, CheckedAt: time.Now().UnixMilli()}
 	}
@@ -151,50 +155,11 @@ func (a *App) probeExit(request exitProbeRequest) (result exitProbeResult) {
 	default:
 		return fail("busy")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	snap, err := a.applySnapshot()
+	snap, runtime, selections, err := a.probeRuntime(ctx, request.Proxy)
 	if err != nil {
 		return fail("offline")
-	}
-	raw, err := os.ReadFile(resolvePath(headlessCoreConfigFilePath))
-	var core headlessCoreConfig
-	var runtime probeRuntime
-	if err != nil || digestBytes(raw) != snap.Active || json.Unmarshal(raw, &core) != nil || json.Unmarshal(raw, &runtime) != nil {
-		return fail("offline")
-	}
-	api := core.Experimental.ClashAPI
-	address, port, err := localController(api.ExternalController)
-	if err != nil || !ownsLocalController(ctx, snap.PID, port) {
-		return fail("offline")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/proxies", nil)
-	if err != nil {
-		return fail("offline")
-	}
-	if api.Secret != "" {
-		req.Header.Set("Authorization", "Bearer "+api.Secret)
-	}
-	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 3 * time.Second, CheckRedirect: noExitRedirect}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fail("offline")
-	}
-	defer resp.Body.Close()
-	var live struct {
-		Proxies map[string]struct{ Now string }
-	}
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&live) != nil {
-		return fail("offline")
-	}
-	if _, found := live.Proxies[request.Proxy]; !found {
-		return fail("offline")
-	}
-	selections := map[string]string{}
-	for tag, p := range live.Proxies {
-		if p.Now != "" {
-			selections[tag] = p.Now
-		}
 	}
 	password := rand.Text()
 	conf, chain, err := exitProbeConfig(runtime, selections, request.Proxy, password)
@@ -215,6 +180,54 @@ func (a *App) probeExit(request exitProbeRequest) (result exitProbeResult) {
 	if err != nil {
 		return fail("startup")
 	}
+	result.Revision = probeRevision(snap, chain, conf)
 	result.Chain = chain
 	return result
+}
+
+func (a *App) probeRuntime(ctx context.Context, proxy string) (coreApplySnapshot, probeRuntime, map[string]string, error) {
+	snap, err := a.applySnapshot()
+	if err != nil {
+		return coreApplySnapshot{}, probeRuntime{}, nil, errors.New("offline")
+	}
+	raw, err := os.ReadFile(resolvePath(headlessCoreConfigFilePath))
+	var core headlessCoreConfig
+	var runtime probeRuntime
+	if err != nil || digestBytes(raw) != snap.Active || json.Unmarshal(raw, &core) != nil || json.Unmarshal(raw, &runtime) != nil {
+		return coreApplySnapshot{}, probeRuntime{}, nil, errors.New("offline")
+	}
+	api := core.Experimental.ClashAPI
+	address, port, err := localController(api.ExternalController)
+	if err != nil || !ownsLocalController(ctx, snap.PID, port) {
+		return coreApplySnapshot{}, probeRuntime{}, nil, errors.New("offline")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/proxies", nil)
+	if err != nil {
+		return coreApplySnapshot{}, probeRuntime{}, nil, errors.New("offline")
+	}
+	if api.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+api.Secret)
+	}
+	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 3 * time.Second, CheckRedirect: noExitRedirect}
+	resp, err := client.Do(req)
+	if err != nil {
+		return coreApplySnapshot{}, probeRuntime{}, nil, errors.New("offline")
+	}
+	defer resp.Body.Close()
+	var live struct {
+		Proxies map[string]struct{ Now string }
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&live) != nil {
+		return coreApplySnapshot{}, probeRuntime{}, nil, errors.New("offline")
+	}
+	if _, found := live.Proxies[proxy]; !found {
+		return coreApplySnapshot{}, probeRuntime{}, nil, errors.New("offline")
+	}
+	selections := map[string]string{}
+	for tag, p := range live.Proxies {
+		if p.Now != "" {
+			selections[tag] = p.Now
+		}
+	}
+	return snap, runtime, selections, nil
 }

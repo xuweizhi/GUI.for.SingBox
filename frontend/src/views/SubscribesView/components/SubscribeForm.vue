@@ -2,7 +2,7 @@
 import { ref, inject, computed, h, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { FileExists, GetSystemProxy, HttpGet, ReadFile } from '@/bridge'
+import { GetSystemProxy, HttpGet } from '@/bridge'
 import {
   DefaultTestTimeout,
   DefaultTestURL,
@@ -13,6 +13,7 @@ import { RequestProxyMode } from '@/enums/app'
 import { useBool } from '@/hooks'
 import { useFormDraft } from '@/hooks/useFormDraft'
 import { useAppSettingsStore, useSubscribesStore } from '@/stores'
+import { nodeEditorReader } from '@/stores/resourceVersions'
 import {
   buildSingBoxOutbound,
   deepClone,
@@ -29,6 +30,7 @@ import {
 } from '@/utils/subscriptionConfig'
 
 import Button from '@/components/Button/index.vue'
+
 import CustomNodeEditor from './CustomNodeEditor.vue'
 
 interface Props {
@@ -119,10 +121,8 @@ const handleSave = async () => {
       if (customTargetMode.value === 'existing' && customTargetSubId.value) {
         const target = subscribeStore.getSubscribeById(customTargetSubId.value)
         if (!target) throw new Error('Target subscription not found')
-        const raw = await ReadFile(target.path).catch(async (error) => {
-          if (target.proxies.length || (await FileExists(target.path))) throw error
-          return '[]'
-        })
+        const snapshot = await nodeEditorReader(target)()
+        const raw = snapshot.raw ?? '[]'
         const { outbounds: existingEntries } = extractSubscriptionConfig(JSON.parse(raw))
         if (existingEntries.some((entry) => entry.tag === outbound.tag)) {
           return invalid('tag', t('subscribe.duplicateNodeTag', [outbound.tag]))
@@ -135,6 +135,7 @@ const handleSave = async () => {
           type: outbound.type,
         })
         await subscribeStore.editSubscribe(target.id, nextSub, {
+          snapshot,
           content: JSON.stringify(nextEntries, null, 2),
           assignments: [],
         })

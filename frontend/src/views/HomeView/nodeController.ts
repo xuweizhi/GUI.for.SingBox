@@ -1,7 +1,13 @@
+import { subscriptionNotice } from '@/constant/regionPresets'
 import { getOutboundRole, getPrimaryProxyOutbound } from '@/utils/outboundPolicy'
 
 import type { CoreApiProxy } from '@/types/kernel'
-import type { DelayErrorCategory, DelayStatus, NodeDelayError, NodeListItem } from '@/utils/nodeDelay'
+import type {
+  DelayErrorCategory,
+  DelayStatus,
+  NodeDelayError,
+  NodeListItem,
+} from '@/utils/nodeDelay'
 
 export { delayColor } from '@/utils/nodeDelay'
 export type { DelayErrorCategory, DelayStatus, NodeDelayError, NodeListItem }
@@ -25,14 +31,6 @@ export interface PrimaryNodeState extends ProxyChain {
 }
 
 type NodeProfile = Pick<IProfile, 'route' | 'outbounds' | 'primary_proxy_outbound'> | undefined
-
-const nonDelayTestableNamePatterns = [
-  /剩余流量/i,
-  /下次重置|重置剩余/i,
-  /套餐到期|套餐过期时间/i,
-  /线路持续更新/i,
-  /企业套餐/i,
-] as const
 
 export const classifyDelayError = (error: string): DelayErrorCategory => {
   const message = error.toLowerCase()
@@ -270,7 +268,7 @@ export const filterAndSortNodes = (
 export const isDelayTestableNode = (name: string, proxy?: CoreApiProxy) => {
   if (!proxy) return false
   if (proxy.type === 'Reject') return false
-  return !nonDelayTestableNamePatterns.some((pattern) => pattern.test(name))
+  return !subscriptionNotice.test(name)
 }
 
 export const getDelayTestableNodeNames = (

@@ -385,6 +385,9 @@ func (a *App) applyCandidate(req coreApplyRequest) (coreApplyResult, error) {
 }
 
 func checkCoreRecovery() error {
+	if _, err := os.Stat(resolvePath(upgradeJournal)); !os.IsNotExist(err) {
+		return errors.New("unfinished core upgrade requires attention")
+	}
 	if _, err := os.Stat(resolvePath(applyJournal)); !os.IsNotExist(err) {
 		return errors.New("unfinished core recovery requires attention")
 	}

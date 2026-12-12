@@ -559,6 +559,9 @@ func (w *scheduledTaskWorkerSupervisor) supportedTypesSliceLocked() []string {
 }
 
 func (w *scheduledTaskWorkerSupervisor) ensureStarted() error {
+	if _, err := os.Stat(resolvePath(upgradeJournal)); !os.IsNotExist(err) {
+		return errors.New("pending upgrade")
+	}
 	w.mu.Lock()
 	if w.cmd != nil && w.available {
 		w.mu.Unlock()
@@ -777,7 +780,16 @@ func (w *scheduledTaskWorkerSupervisor) stopScheduler() {
 }
 
 func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([]scheduledTaskWorkerResultItem, error) {
+	if _, err := os.Stat(resolvePath(upgradeJournal)); !os.IsNotExist(err) {
+		return nil, errors.New("pending upgrade")
+	}
 	startTime := time.Now().UnixMilli()
+	var op *operationEntry
+	if w.app != nil && (task.Type == "update::subscription" || task.Type == "update::all::subscription" || task.Type == "update::all::subscription::sync-outbound-refs") {
+		ops := w.app.operations()
+		op, _, _ = ops.begin(nil, "scheduledSubscription", "", nil, false)
+		ops.progress(op, "updating", nil, 0, 0)
+	}
 	var batch *subscriptionBatch
 	result := func() []scheduledTaskWorkerResultItem {
 		dataMutationMu.Lock()
@@ -798,8 +810,36 @@ func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([
 			}
 		}
 	}
-	application := w.finishSubscriptionBatch(batch, result)
-	return w.finishTaskLog(task, startTime, result, application)
+	if op != nil {
+		w.app.operations().progress(op, "applying", nil, len(result), len(result))
+	}
+	application := w.finishSubscriptionBatch(batch, result, op)
+	items, err := w.finishTaskLog(task, startTime, result, application)
+	if op != nil {
+		failed := 0
+		for _, item := range result {
+			if !item.OK {
+				failed++
+			}
+		}
+		state := "succeeded"
+		if err != nil || failed > 0 && failed == len(result) {
+			state = "failed"
+		} else if failed > 0 {
+			state = "partial"
+		} else if application != nil {
+			switch application.State {
+			case "restored", "failed", "recoveryFailed":
+				state = application.State
+			default:
+				if application.Reason == "applyFailed" {
+					state = "partial"
+				}
+			}
+		}
+		w.app.operations().finish(op, state, "", failed)
+	}
+	return items, err
 }
 func (w *scheduledTaskWorkerSupervisor) mutateTask(task scheduledTaskConfig, startTime int64) []scheduledTaskWorkerResultItem {
 

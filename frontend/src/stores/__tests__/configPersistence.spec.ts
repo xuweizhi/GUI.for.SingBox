@@ -57,8 +57,9 @@ vi.mock('@/stores/env', () => ({
   }),
 }))
 
-import { FileExists, ReadFile, RemoveFile, Requests } from '@/bridge'
 import * as browserBridge from '@/bridge/browser/go/bridge/App'
+
+import { FileExists, ReadFile, RemoveFile, Requests } from '@/bridge'
 import { RequestMethod, RequestProxyMode } from '@/enums/app'
 import { useAppSettingsStore } from '@/stores/appSettings'
 import { useProfilesStore } from '@/stores/profiles'
@@ -100,6 +101,7 @@ import { parse } from 'yaml'
 import { SubscribesFilePath, ProfilesFilePath, NodeGroupsFilePath } from '@/constant/app'
 import { DefaultNodeGroup } from '@/constant/nodeGroup'
 import { useNodeGroupsStore } from '@/stores/nodeGroups'
+import { revisionOf, useResourceVersions } from '@/stores/resourceVersions'
 import { eventBus } from '@/utils/eventBus'
 describe('configuration store transaction regressions', () => {
   beforeEach(() => {
@@ -109,13 +111,11 @@ describe('configuration store transaction regressions', () => {
     writeFile.mockReset()
     vi.stubGlobal(
       'matchMedia',
-      vi
-        .fn()
-        .mockReturnValue({
-          matches: false,
-          addEventListener: vi.fn(),
-          removeEventListener: vi.fn(),
-        }),
+      vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
     )
   })
   const init = () => {
@@ -167,8 +167,13 @@ describe('configuration store transaction regressions', () => {
       patch.mockRejectedValueOnce(new Error('conflict'))
       await expect(store.editSubscriptionSettings(original, draft)).rejects.toThrow('conflict')
       expect(store.subscribes[0]!.url).toBe(original.url)
+      const snapshot = JSON.stringify([{ ...draft, updateTime: 123 }])
+      vi.mocked(ReadFile).mockResolvedValueOnce(snapshot)
       await store.editSubscriptionSettings(original, draft)
-      expect(patch).toHaveBeenLastCalledWith('s', { url: { before: original.url, after: draft.url } })
+      expect(useResourceVersions().versions[SubscribesFilePath]).toBe(revisionOf(snapshot))
+      expect(patch).toHaveBeenLastCalledWith('s', {
+        url: { before: original.url, after: draft.url },
+      })
       expect(store.subscribes[0]).toMatchObject({ url: draft.url, updateTime: 123 })
       expect(writeFile).not.toHaveBeenCalled()
     } finally {
@@ -250,7 +255,87 @@ describe('configuration store transaction regressions', () => {
     expect(emit).toHaveBeenCalledWith('nodeGroupChange', { id: 'g' })
     emit.mockRestore()
   })
-  it('restores cache and leaves metadata unchanged after a failed refresh commit', async () => {
+  it('submits original revisions and never replays a cache after a concurrent save', async () => {
+    const { store } = init()
+    const sub = store.getSubscribeTemplate('A')
+    const resources = useResourceVersions()
+    const raw = JSON.stringify([sub])
+    resources.track(SubscribesFilePath, raw)
+    store.subscribes = [sub]
+    const expected = revisionOf(raw)
+    writeFile.mockRejectedValueOnce(new Error('conflict'))
+    await expect(
+      store.editSubscribe(sub.id, sub, {
+        snapshot: { metadata: expected, raw: '[]' },
+        content: '[]',
+        assignments: [],
+      }),
+    ).rejects.toThrow('conflict')
+    expect(writeFile).toHaveBeenCalledExactlyOnceWith(SubscribesFilePath, expect.any(String), {
+      ExpectedSHA256: expected,
+      ExpectedRevisions: { [sub.path]: revisionOf('[]') },
+      Related: [{ path: sub.path, content: '[]' }],
+    })
+    expect(resources.versions[SubscribesFilePath]).toBe(expected)
+    resources.track(SubscribesFilePath, 'changed')
+    await expect(
+      store.editSubscribe(sub.id, sub, {
+        snapshot: { metadata: expected, raw: '[]' },
+        content: '[]',
+        assignments: [],
+      }),
+    ).rejects.toThrow(/changed while editing/)
+    expect(writeFile).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores late write responses after another login loaded newer revisions', async () => {
+    const { store } = init()
+    const resources = useResourceVersions()
+    writeFile.mockImplementationOnce(async () => {
+      store.stopSession()
+      resources.track(SubscribesFilePath, 'new')
+      return ''
+    })
+    await expect(
+      resources.persist([{ path: SubscribesFilePath, content: 'old' }], {}),
+    ).rejects.toThrow('Session changed')
+    expect(resources.versions[SubscribesFilePath]).toBe(revisionOf('new'))
+  })
+
+  it('cleans staged payloads after an oversized refresh conflicts', async () => {
+    const resources = useResourceVersions()
+    const path = 'data/subscribes/example.json'
+    const large = '中'.repeat(3 * 1024 * 1024)
+    const related = [
+      { path, content: large },
+      { path: 'data/subscribes/second.json', content: large },
+    ]
+    const dependencies = Object.fromEntries(related.map((f) => [f.path, 'missing']))
+    writeFile
+      .mockResolvedValueOnce('')
+      .mockResolvedValueOnce('')
+      .mockRejectedValueOnce(new Error('conflict'))
+    vi.mocked(RemoveFile).mockClear()
+    await expect(
+      resources.persist([...related, { path: SubscribesFilePath, content: '[]' }], dependencies),
+    ).rejects.toThrow('conflict')
+    expect(writeFile).toHaveBeenCalledTimes(3)
+    const options = writeFile.mock.calls[2]![2]
+    const digest = revisionOf(large)
+    for (const [i, file] of related.entries()) {
+      const staged = options.Related[i]
+      expect(staged).toMatchObject({
+        path: file.path,
+        content: '',
+        digest,
+        stage: expect.stringMatching(/^[a-f0-9]{64}$/),
+      })
+      expect(RemoveFile).toHaveBeenCalledWith('data/.subscription-stage/' + staged.stage)
+    }
+    expect(RemoveFile).toHaveBeenCalledTimes(2)
+  }, 15000)
+
+  it('leaves cache and metadata unchanged after a failed refresh commit', async () => {
     const { store } = init()
     const s = store.getSubscribeTemplate('S')
     s.id = 's'

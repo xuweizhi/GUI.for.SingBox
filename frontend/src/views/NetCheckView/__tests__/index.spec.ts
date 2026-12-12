@@ -47,6 +47,9 @@ const mountView = () =>
     },
   })
 
+vi.mock('@/views/NetCheckView/components/NodeProbePanel.vue', () => ({
+  default: { template: '<div class="probe-panel"/>' },
+}))
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({
     t: (key: string) => key,

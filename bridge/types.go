@@ -14,12 +14,16 @@ type App struct {
 	TaskWorker    *scheduledTaskWorkerSupervisor
 	statistics    *statisticsService
 	lifecycle     sync.Mutex
+	upgrade       sync.Mutex
+	maintenance   sync.RWMutex
 	lastOperation string
 	lastApply     coreApplyResult
 	coreStartTime int64
 	coreProcess   *os.Process // Protected by coreStartMu; independent of exec.Cmd.Wait.
 	workerOnce    sync.Once
 	startupOnce   sync.Once
+	opsOnce       sync.Once
+	ops           *operationRegistry
 	eventsOnce    sync.Once
 	events        *eventHub
 }
@@ -63,15 +67,18 @@ type Range struct {
 }
 
 type RelatedConfigFile struct {
+	Stage   string
+	Digest  string
 	Path    string
 	Content string
 }
 
 type IOOptions struct {
-	Related        []RelatedConfigFile
-	ExpectedSHA256 string // Empty disables the check; "missing" requires an absent file.
-	Mode           string // Binary / Text
-	Range          string // "start-end" / "start-" / "-end"
+	Related           []RelatedConfigFile
+	ExpectedRevisions map[string]string
+	ExpectedSHA256    string // Empty disables the check; "missing" requires an absent file.
+	Mode              string // Binary / Text
+	Range             string // "start-end" / "start-" / "-end"
 }
 
 type FlagResult struct {
@@ -104,9 +111,12 @@ type HTTPResult struct {
 }
 
 type AppConfig struct {
-	AutoStartKernel bool           `yaml:"autoStartKernel"`
-	Log             LogSettings    `yaml:"log"`
-	Kernel          KernelSettings `yaml:"kernel"`
+	GithubToken        string         `yaml:"githubApiToken"`
+	GithubMirror       string         `yaml:"githubDownloadMirror"`
+	GithubAcceleration bool           `yaml:"githubDownloadAcceleration"`
+	AutoStartKernel    bool           `yaml:"autoStartKernel"`
+	Log                LogSettings    `yaml:"log"`
+	Kernel             KernelSettings `yaml:"kernel"`
 }
 
 type LogSettings struct {

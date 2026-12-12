@@ -173,7 +173,7 @@ func equivalentConfig(a, b []byte) bool {
 	return json.Unmarshal(a, &first) == nil && json.Unmarshal(b, &second) == nil && reflect.DeepEqual(first, second)
 }
 
-func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscriptionBatch, result []scheduledTaskWorkerResultItem) *subscriptionApplication {
+func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscriptionBatch, result []scheduledTaskWorkerResultItem, op *operationEntry) *subscriptionApplication {
 	if batch == nil {
 		return nil
 	}
@@ -280,6 +280,9 @@ func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscript
 	}
 	status.State = application.State
 	if status.State == "applied" && len(tests) > 0 {
+		if op != nil {
+			w.app.operations().progress(op, "checking", nil, len(result), len(result))
+		}
 		w.app.checkUpdatedNodes(application.PID, updated, tests, status)
 	}
 	return status

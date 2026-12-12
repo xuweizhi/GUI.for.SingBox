@@ -229,6 +229,12 @@ class Picker {
   }
 }
 
+// Programmatic dialogs are mounted outside AppShell and outlive route changes.
+const sessionDialogs = new Set<() => void>()
+export function closeSessionDialogs() {
+  for (const close of sessionDialogs) close()
+}
+
 const buildConfirm = (
   title: string,
   message: string,
@@ -239,6 +245,13 @@ const buildConfirm = (
     const { t } = i18n.global
     const dom = document.createElement('div')
     dom.style.cssText = ContainerCssText
+    const dismiss = () => {
+      sessionDialogs.delete(dismiss)
+      reject(t('common.canceled'))
+      render(null, dom)
+      dom.remove()
+    }
+    sessionDialogs.add(dismiss)
     const vnode = h(ConfirmComp, {
       title,
       message,
@@ -247,6 +260,7 @@ const buildConfirm = (
       onConfirm: resolve,
       onCancel: () => reject(t('common.canceled')),
       onFinish: () => {
+        sessionDialogs.delete(dismiss)
         render(null, dom)
         dom.remove()
       },
@@ -313,6 +327,7 @@ export const modal = (options: ModalProps = {}, slots: ModalSlots = {}) => {
   const cleanup = () => {
     if (cleaned) return
     cleaned = true
+    sessionDialogs.delete(cleanup)
     try {
       userAfterDestroy?.()
     } finally {
@@ -321,6 +336,7 @@ export const modal = (options: ModalProps = {}, slots: ModalSlots = {}) => {
     }
   }
 
+  sessionDialogs.add(cleanup)
   const protectedProps = () => ({
     container: '#' + id,
     afterDestroy() {

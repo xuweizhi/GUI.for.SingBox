@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 
+import { GetRuntimeStatus } from '@/bridge/browser/go/bridge/App'
+
 import {
   getProxies,
   getConfigs,
@@ -306,6 +308,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
   const stopping = ref(false)
   const restarting = ref(false)
   const needRestart = ref(false)
+  let pendingAtDisconnect = false
   const coreStateLoading = ref(true)
   let processGeneration = 0
   let sessionRevision = 0
@@ -329,6 +332,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
   const detachCore = () => {
     ++processGeneration
     ++sessionRevision
+    pendingAtDisconnect = false
     ++refreshRevision
     needRestart.value = false
     destroyWebsocket()
@@ -341,7 +345,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     proxies.value = {}
     resetConfig()
   }
-  const attachCore = async (pid: number) => {
+  const attachCore = async (pid: number, preservePending = false) => {
     const generation = processGeneration
     try {
       await Promise.all([refreshConfig(), refreshProviderProxies()])
@@ -349,7 +353,11 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       initWebsocket(checkDisconnectedCore)
       corePid.value = pid
       running.value = true
-      needRestart.value = false
+      // Replacing a binary does not apply any pending profile edits. The old
+      // process may have reported its exit before the replacement was ready.
+      if (!preservePending) needRestart.value = false
+      else if (pendingAtDisconnect) markPending()
+      pendingAtDisconnect = false
     } catch (error) {
       if (generation === processGeneration) detachCore()
       throw error
@@ -366,7 +374,12 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       const pid = await findOwnedCore()
       if (generation !== processGeneration) return
       if (pid > 0) await attachCore(pid)
-      else if (appSettingsStore.app.autoStartKernel && !(await FileExists(CoreApplyJournal))) {
+      else if (
+        appSettingsStore.app.autoStartKernel &&
+        !(await FileExists(CoreApplyJournal)) &&
+        !(await FileExists('data/.core-upgrade/pending.json')) &&
+        !(await GetRuntimeStatus().catch(() => undefined))?.recoveredUpgrade
+      ) {
         if (generation === processGeneration) await startCore()
       }
     } finally {
@@ -423,6 +436,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       throw new Error('Core exited before startup completed')
     corePid.value = pid
     running.value = true
+    pendingAtDisconnect = false
     needRestart.value = false
 
     initWebsocket(checkDisconnectedCore)
@@ -445,6 +459,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       nodeDetours.value = new Map()
       corePid.value = -1
       running.value = false
+      pendingAtDisconnect = !stopping.value && needRestart.value
       needRestart.value = false
       destroyWebsocket()
       resetConfig()
@@ -468,7 +483,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       ++refreshRevision
       destroyWebsocket()
       runtimeProfile = undefined
-      await attachCore(pid)
+      await attachCore(pid, true)
     }
   }
   const checkDisconnectedCore = () => {
@@ -589,7 +604,10 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       const { path, catalog, isAlpha } = candidate ?? (await prepareCore(generation, _profile))
       try {
         if (generation !== processGeneration) throw new Error('Core startup cancelled')
-        if (await FileExists(CoreApplyJournal))
+        if (
+          (await FileExists(CoreApplyJournal)) ||
+          (await FileExists('data/.core-upgrade/pending.json'))
+        )
           throw new Error('Unfinished core recovery. Verify the runtime files before starting.')
         if (generation !== processGeneration) throw new Error('Core startup cancelled')
         await replaceFileWithRollback(
@@ -812,8 +830,10 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       running.value &&
       profile &&
       ids.some((id) => profileUsesSubscription(profile, id, nodeGroupsStore.nodeGroups))
-    )
-      needRestart.value = true
+    ) {
+      if (change?.deferApply) markPending()
+      else needRestart.value = true
+    }
   })
 
   const collectRulesetIDs = () => {
@@ -906,6 +926,23 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     stopCore,
     restartCore,
     initCoreState,
+    async syncManagedCore() {
+      if (starting.value || stopping.value || restarting.value) return
+      const revision = sessionRevision
+      const generation = processGeneration
+      const pid = await findOwnedCore()
+      if (revision !== sessionRevision || generation !== processGeneration || corePid.value === pid)
+        return
+      if (pid <= 0) {
+        if (running.value) await onCoreStopped()
+        return
+      }
+      ++processGeneration
+      ++refreshRevision
+      destroyWebsocket()
+      runtimeProfile = undefined
+      await attachCore(pid, true)
+    },
     detachCore,
     pid: corePid,
     syncSubscriptionApplication,

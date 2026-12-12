@@ -119,8 +119,16 @@ func getHeadlessKernelRuntimeConfig() KernelRuntimeConfig {
 	if strings.EqualFold(currentConfig().Kernel.Branch, "alpha") {
 		runtimeConfig = currentConfig().Kernel.Alpha
 	}
-	if len(runtimeConfig.Args) == 0 {
-		runtimeConfig.Args = []string{
+	runtimeConfig.Args = effectiveCoreArgs(runtimeConfig.Args)
+	if runtimeConfig.Env == nil {
+		runtimeConfig.Env = map[string]string{}
+	}
+	return runtimeConfig
+}
+
+func effectiveCoreArgs(args []string) []string {
+	if len(args) == 0 {
+		return []string{
 			"run",
 			"--disable-color",
 			"-c",
@@ -129,10 +137,7 @@ func getHeadlessKernelRuntimeConfig() KernelRuntimeConfig {
 			"$APP_BASE_PATH/$CORE_BASE_PATH",
 		}
 	}
-	if runtimeConfig.Env == nil {
-		runtimeConfig.Env = map[string]string{}
-	}
-	return runtimeConfig
+	return args
 }
 
 func getHeadlessCoreFileName() string {

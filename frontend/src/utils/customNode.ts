@@ -268,7 +268,12 @@ export const parseCustomNodeUri = (rawUri: string): CustomNodeParseResult => {
       const parsed = JSON.parse(trimmed)
       const draft = outboundToCustomNodeDraft(parsed)
       if (!draft) return { ok: false, error: 'subscribe.customNode.unsupportedProtocol' }
-      return { ok: true, draft, missingFields: getCustomNodeMissingFields(draft), rawOutbound: parsed }
+      return {
+        ok: true,
+        draft,
+        missingFields: getCustomNodeMissingFields(draft),
+        rawOutbound: parsed,
+      }
     } catch {
       return { ok: false, error: 'subscribe.customNode.invalidUri' }
     }
@@ -341,7 +346,7 @@ export const parseCustomNodeUri = (rawUri: string): CustomNodeParseResult => {
       const parsedHost = parseStandardUrl(`http://${hostPortRaw}`)
       if (parsedHost) {
         server = stripBrackets(parsedHost.hostname)
-        port = parsePort(parsedHost.port)
+        port = parsePort(parsedHost.port || (hostPortRaw.endsWith(':80') ? 80 : ''))
       }
     } else {
       // Legacy: ss://BASE64(method:pass@host:port)
@@ -359,7 +364,7 @@ export const parseCustomNodeUri = (rawUri: string): CustomNodeParseResult => {
       const parsedHost = parseStandardUrl(`http://${hostPort}`)
       if (parsedHost) {
         server = stripBrackets(parsedHost.hostname)
-        port = parsePort(parsedHost.port)
+        port = parsePort(parsedHost.port || (hostPort.endsWith(':80') ? 80 : ''))
       }
     }
 
@@ -382,7 +387,9 @@ export const parseCustomNodeUri = (rawUri: string): CustomNodeParseResult => {
 
   const tag = url.hash ? safeDecode(url.hash.slice(1)).trim() : ''
   const server = stripBrackets(url.hostname)
-  const port = parsePort(url.port)
+  const port = parsePort(
+    url.port || (/^http:\/\/[^/?#]*:80(?:[/?#]|$)/.test(normalizedUrlString) ? 80 : ''),
+  )
   const params = url.searchParams
 
   if (['socks', 'socks5', 'socks4', 'socks4a'].includes(scheme)) {
@@ -522,7 +529,12 @@ export const buildSingBoxOutbound = (draft: CustomNodeDraft): CustomNodeBuildRes
   if (!tag) return { ok: false, field: 'tag', error: 'workspace.required' }
 
   // Passthrough for exotic protocols parsed via fallback converter
-  if (draft.extra && typeof draft.extra === 'object' && draft.extra.type && draft.extra.type !== draft.protocol) {
+  if (
+    draft.extra &&
+    typeof draft.extra === 'object' &&
+    draft.extra.type &&
+    draft.extra.type !== draft.protocol
+  ) {
     return { ok: true, outbound: { ...draft.extra, tag } }
   }
 
@@ -570,7 +582,9 @@ export const buildSingBoxOutbound = (draft: CustomNodeDraft): CustomNodeBuildRes
       if (!draft.uuid.trim()) return { ok: false, field: 'uuid', error: 'workspace.required' }
       outbound.uuid = draft.uuid.trim()
       outbound.security = draft.security.trim() || 'auto'
-      outbound.alter_id = Number.isFinite(draft.alterId) ? Math.max(0, Math.floor(draft.alterId)) : 0
+      outbound.alter_id = Number.isFinite(draft.alterId)
+        ? Math.max(0, Math.floor(draft.alterId))
+        : 0
       break
     case 'hysteria2':
       if (!draft.password) return { ok: false, field: 'password', error: 'workspace.required' }

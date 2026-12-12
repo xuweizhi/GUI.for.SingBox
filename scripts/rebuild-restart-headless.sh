@@ -3,6 +3,18 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE_NAME="gui.for.singbox-headless"
+check_health() {
+  [[ -n "${WEBUI_HEALTH_URL:-}" ]] || return 0
+  local response
+  for attempt in {1..15}; do
+    if response=$(curl --noproxy '*' --fail --silent --max-time 2 -- "$WEBUI_HEALTH_URL") && [[ "$response" == '{"status":"ok"}' ]]; then
+      return 0
+    fi
+    sleep 1
+  done
+  printf 'WebUI health check timed out\n' >&2
+  return 1
+}
 SKIP_INSTALL=0
 STATUS_ONLY=0
 RESTART_ONLY=0
@@ -62,6 +74,7 @@ fi
 
 if [[ "$RESTART_ONLY" -eq 1 ]]; then
   sudo systemctl restart "$SERVICE_NAME"
+  check_health
   systemctl status "$SERVICE_NAME" --no-pager
   exit 0
 fi
@@ -84,4 +97,5 @@ go build -trimpath -ldflags="-s -w -X guiforcores/bridge.AppVersion=$APP_VERSION
 
 sudo systemctl daemon-reload
 sudo systemctl restart "$SERVICE_NAME"
+check_health
 systemctl status "$SERVICE_NAME" --no-pager

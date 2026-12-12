@@ -11,6 +11,7 @@ import type { NodeController } from '@/views/HomeView/useNodeController'
 
 import type { RuntimeNodeDetails } from '../runtimeNodeDetails'
 import ExitProbe from './ExitProbe.vue'
+import NodeProbePanel from './NodeProbePanel.vue'
 
 const props = defineProps<{
   controller: NodeController
@@ -25,6 +26,7 @@ const renderText = (value?: string) => {
   return typeof te === 'function' ? (te(value) ? t(value) : value) : t(value)
 }
 const nodeFilter = ref('')
+const exitReport = ref<{ runtimeRevision?: string; ip?: string; checkedAt: number }>()
 const operationError = ref('')
 const readonlyNotice = computed(() => {
   if (props.controller.mode?.value === 'direct') return t('home.nodes.directReadonly')
@@ -239,10 +241,17 @@ watchEffect(() => {
         />
       </div>
 
+      <NodeProbePanel
+        v-if="coreReady && visibleNames.length"
+        :exit="exitReport"
+        :names="visibleNames"
+        :selected="controller.selectedGroup.value?.now"
+      />
       <ExitProbe
         :names="visibleNames"
         :selected="controller.selectedGroup.value?.now"
         :group="controller.selectedGroupName.value"
+        @result="exitReport = $event"
       />
       <div v-if="operationError" class="mb-8 text-12 text-danger" role="alert">
         {{ renderText(operationError) }}

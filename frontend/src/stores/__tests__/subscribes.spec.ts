@@ -1,5 +1,5 @@
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { writeFile, getSystemProxy, getProxyEndpoint } = vi.hoisted(() => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
@@ -57,13 +57,24 @@ vi.mock('@/stores/env', () => ({
   }),
 }))
 
+import * as browserBridge from '@/bridge/browser/go/bridge/App'
+
 import { ReadFile, Requests } from '@/bridge'
+import { DefaultSubscribeScript, SubscribesFilePath } from '@/constant/app'
 import { RequestMethod, RequestProxyMode } from '@/enums/app'
 import { useAppSettingsStore } from '@/stores/appSettings'
 import { useProfilesStore } from '@/stores/profiles'
+import { useResourceVersions } from '@/stores/resourceVersions'
 import { useSubscribesStore } from '@/stores/subscribes'
+import { eventBus } from '@/utils/eventBus'
+import { retryTargets } from '@/utils/subscriptionBatch'
 
 import type { Subscription } from '@/types/app'
+
+function committedCache(path: string) {
+  const call = writeFile.mock.calls.find(([name]) => name === SubscribesFilePath)!
+  return call[2].Related.find((file: { path: string }) => file.path === path)?.content
+}
 
 const subscription = (id: string): Subscription => ({
   id,
@@ -113,6 +124,196 @@ describe('subscribes store', () => {
     getSystemProxy.mockReset()
     getSystemProxy.mockResolvedValue('')
     getProxyEndpoint.mockReset()
+  })
+
+  describe('selected updates', () => {
+    const body = JSON.stringify([
+      { type: 'trojan', tag: 'HK01', server: 'example.test', server_port: 443 },
+    ])
+    const file = (id: string) => ({
+      ...subscription(id),
+      type: 'File' as const,
+      url: id + '.json',
+      script: DefaultSubscribeScript,
+    })
+    const diff = (version: string): App.SubscriptionDiff => ({
+      version,
+      added: [],
+      removed: [],
+      changed: [],
+      renamed: [],
+      alsoRenamed: [],
+      dns: false,
+      reordered: false,
+    })
+    const commit = () => vi.spyOn(browserBridge, 'CommitSubscriptionBatch')
+    afterEach(() => vi.restoreAllMocks())
+
+    it('does no work for empty, removed, disabled, busy and manual selections', async () => {
+      const store = useSubscribesStore()
+      store.subscribes = [
+        file('other'),
+        { ...file('busy'), updating: true },
+        { ...file('manual'), type: 'Manual' },
+        { ...file('off'), disabled: true },
+      ]
+      const rpc = commit()
+      expect((await store.updateSelected([])).items).toEqual([])
+      const report = await store.updateSelected(['off', 'missing', 'busy', 'manual', 'manual'])
+      expect(report.items.map((i) => i.reason)).toEqual(['disabled', 'missing', 'busy', 'manual'])
+      expect(retryTargets(report)).toEqual([])
+      expect(ReadFile).not.toHaveBeenCalled()
+      expect(rpc).not.toHaveBeenCalled()
+      expect(store.getSubscribeById('busy')!.updating).toBe(true)
+    })
+
+    it('saves a fixed, deduplicated subset once, defers application and never reports request secrets', async () => {
+      const store = useSubscribesStore()
+      const source = {
+        ...subscription('http'),
+        requestProxyMode: RequestProxyMode.System,
+        script: DefaultSubscribeScript,
+      }
+      store.subscribes = [file('a'), source, file('failed'), file('other')]
+      vi.mocked(ReadFile).mockImplementation(async (path) => {
+        if (path === 'failed.json') throw Error('sensitive-source')
+        if (path === 'a.json') return body
+        return undefined!
+      })
+      vi.mocked(Requests).mockResolvedValueOnce({ status: 200, headers: {}, body } as Awaited<
+        ReturnType<typeof Requests>
+      >)
+      const rpc = commit().mockResolvedValue({
+        ok: true,
+        revision: 'after',
+        diffs: { http: { ...diff('v1'), added: ['node'] }, a: { ...diff('v2'), added: ['node'] } },
+      })
+      const emit = vi.spyOn(eventBus, 'emit')
+      const selection = ['http', 'a', 'failed', 'http']
+      const progress = vi.fn()
+      const work = store.updateSelected(selection, RequestProxyMode.None, progress)
+      selection.push('other')
+      const report = await work
+      expect(report.items.map((i) => i.state)).toEqual(['updated', 'updated', 'failed'])
+      expect(retryTargets(report)).toEqual(['failed'])
+      expect(JSON.stringify(report)).not.toContain('sensitive-source')
+      expect(JSON.stringify(report)).not.toContain(source.url)
+      expect(rpc).toHaveBeenCalledTimes(1)
+      expect(rpc.mock.calls[0]![0].items.map((i) => i.id)).toEqual(['http', 'a'])
+      expect(JSON.stringify(rpc.mock.calls)).not.toContain(source.url)
+      expect(emit).toHaveBeenCalledExactlyOnceWith('subscriptionsChange', {
+        ids: ['http', 'a'],
+        deferApply: true,
+      })
+      expect(store.getSubscribeById('http')).toMatchObject({
+        requestProxyMode: RequestProxyMode.System,
+        updating: false,
+      })
+      expect(store.getSubscribeById('other')!.updateTime).toBe(0)
+      expect(getSystemProxy).not.toHaveBeenCalled()
+      expect(useResourceVersions().versions[SubscribesFilePath]).toBe('after')
+      expect(progress.mock.calls.map((c) => c[0])).toEqual(
+        expect.arrayContaining(['preparing', 'fetching', 'parsing', 'saving', 'done']),
+      )
+    })
+
+    it.each(['conflict', 'rollback', 'save', 'unknown'] as const)(
+      'never publishes a failed %s commit',
+      async (code) => {
+        const store = useSubscribesStore()
+        store.subscribes = [file('a')]
+        vi.mocked(ReadFile).mockResolvedValue(body)
+        const rpc = commit()
+        if (code === 'unknown') rpc.mockRejectedValueOnce(Error('disconnected'))
+        else rpc.mockResolvedValueOnce({ ok: false, code })
+        const emit = vi.spyOn(eventBus, 'emit')
+        const report = await store.updateSelected(['a'])
+        expect(report.items[0]).toMatchObject({
+          state: code === 'conflict' ? 'conflict' : 'failed',
+          reason: code,
+          retryable: code === 'save',
+        })
+        expect(store.subscribes[0]).toMatchObject({ updating: false, updateTime: 0 })
+        expect(emit).not.toHaveBeenCalled()
+        expect(writeFile).not.toHaveBeenCalled()
+      },
+    )
+
+    it('saves provider announcements without scheduling application or replaying the hook', async () => {
+      const store = useSubscribesStore()
+      const previous = {
+        ...file('a'),
+        proxies: [{ id: 'n', tag: 'HK01', type: 'trojan' }],
+        lastDiff: diff('same'),
+      }
+      previous.script =
+        'const onSubscribe = async (proxies, subscription) => { subscription.announcement=(subscription.announcement||"")+"x"; return {proxies,subscription} }'
+      store.subscribes = [previous]
+      vi.mocked(ReadFile).mockResolvedValue(body)
+      const rpc = commit().mockResolvedValue({
+        ok: true,
+        revision: 'after',
+        diffs: { a: diff('same') },
+      })
+      const emit = vi.spyOn(eventBus, 'emit')
+      const report = await store.updateSelected(['a'])
+      expect(report.items[0]?.state).toBe('unchanged')
+      expect(rpc.mock.calls[0]![0].items[0]?.fields.announcement).toBe('x')
+      expect(emit).not.toHaveBeenCalled()
+    })
+
+    it('rejects an oversized UTF-8 RPC body before transport', async () => {
+      const fetch = vi.spyOn(globalThis, 'fetch')
+      const result = await browserBridge.CommitSubscriptionBatch({
+        batchId: 'batch',
+        revision: 'v',
+        items: [
+          {
+            id: 'a',
+            previous: 'missing',
+            target: 'missing',
+            fields: {},
+            cache: '港'.repeat(6 * 1024 * 1024),
+          },
+        ],
+      })
+      expect(result).toEqual({ ok: false, code: 'oversize' })
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('preserves existing nodes if malformed base64 converts to an empty list', async () => {
+      const store = useSubscribesStore()
+      store.subscribes = [{ ...file('a'), proxies: [{ id: 'n', tag: 'HK', type: 'trojan' }] }]
+      vi.mocked(ReadFile).mockImplementation(async (path) =>
+        path === 'a.json' ? 'not-subscription' : body,
+      )
+      const rpc = commit()
+      const result = await store.updateSelected(['a'])
+      expect(result.items[0]).toMatchObject({ state: 'failed', reason: 'parse' })
+      expect(store.subscribes[0]?.proxies).toHaveLength(1)
+      expect(rpc).not.toHaveBeenCalled()
+    })
+
+    it('rejects source edits from scripts and discards work after session change', async () => {
+      const store = useSubscribesStore()
+      const a = file('a')
+      a.script =
+        'const onSubscribe = async (proxies,subscription)=>({proxies,subscription:{...subscription,url:"other"}})'
+      store.subscribes = [a, file('b')]
+      vi.mocked(ReadFile).mockResolvedValue(body)
+      const rpc = commit()
+      expect((await store.updateSelected(['a'])).items[0]?.reason).toBe('unsupported')
+      let valid = true
+      await store.updateSelected(
+        ['b'],
+        undefined,
+        (phase) => {
+          if (phase === 'parsing') valid = false
+        },
+        () => valid,
+      )
+      expect(rpc).not.toHaveBeenCalled()
+    })
   })
 
   it('adds a new subscription to the default selector and urltest groups', async () => {
@@ -506,7 +707,7 @@ describe('subscribes store', () => {
     expect(result.proxies).toContainEqual(
       expect.objectContaining({ type: 'wireguard', kind: 'endpoint', tag: 'WG' }),
     )
-    const cached = JSON.parse(writeFile.mock.calls.find(([path]) => path === item.path)![1])
+    const cached = JSON.parse(committedCache(item.path))
     expect(cached).toContainEqual({ ...endpoint, _gui_kind: 'endpoint' })
     expect(cached[0].domain_resolver).toBe('provider')
   })
@@ -617,7 +818,7 @@ describe('subscribes store', () => {
       }),
     } as Awaited<ReturnType<typeof Requests>>)
     await store.updateSubscribe(item.id)
-    const cache = JSON.parse(writeFile.mock.calls.find(([path]) => path === item.path)![1])
+    const cache = JSON.parse(committedCache(item.path))
     expect(cache[1]).toMatchObject({ tag: 'Provider / exit', detour: 'Provider / entry' })
     expect(cache[2]).toMatchObject({
       tag: 'Provider / choose',
@@ -650,7 +851,7 @@ describe('subscribes store', () => {
       tag: 'TS',
       kind: 'endpoint',
     })
-    expect(writeFile.mock.calls.some(([path]) => path === item.url)).toBe(false)
+    expect(committedCache(item.url)).toBeUndefined()
   })
   it('preserves backend environment proxy handling instead of falling back to kernel when a system proxy exists', async () => {
     useAppSettingsStore().app.requestProxyMode = RequestProxyMode.Kernel
@@ -687,9 +888,9 @@ describe('subscribes store', () => {
     await store.updateSubscribe(item.id)
     const node = store.subscribes[0]!.proxies[0]!
     expect(node.tag).toBe('Site / HK')
-    expect(writeFile.mock.calls.some(([path]) => path === item.url)).toBe(false)
+    expect(committedCache(item.url)).toBeUndefined()
     const saved = store.subscribes[0]!
-    const processed = writeFile.mock.calls.find(([path]) => path === saved.path)![1]
+    const processed = committedCache(saved.path)
     const cachePath = saved.path
     vi.mocked(ReadFile).mockImplementation(async (path) =>
       path === cachePath ? processed : original,
@@ -709,7 +910,7 @@ describe('subscribes store', () => {
     expect((await generate()).outbounds).toContainEqual(expect.objectContaining({ tag: node.tag }))
   })
 
-  it('writes custom-node subscription file separately so profile related-write allowlist is respected', async () => {
+  it('commits a new cache with the profile and subscription metadata', async () => {
     const subscribesStore = useSubscribesStore()
     const profilesStore = useProfilesStore()
     const appSettingsStore = useAppSettingsStore()
@@ -723,14 +924,47 @@ describe('subscribes store', () => {
       type: 'Manual' as const,
       proxies: [{ id: 'n-1', tag: 'MySocks', type: 'socks' }],
     }
-    const nodeJson = JSON.stringify([{ type: 'socks', tag: 'MySocks', server: '1.2.3.4', server_port: 443 }])
+    const nodeJson = JSON.stringify([
+      { type: 'socks', tag: 'MySocks', server: '1.2.3.4', server_port: 443 },
+    ])
     await subscribesStore.addSubscribe(customSub, true, nodeJson)
 
-    expect(writeFile).toHaveBeenCalledWith(customSub.path, nodeJson)
+    expect(writeFile).not.toHaveBeenCalled()
     expect(writeProfilesSpy).toHaveBeenCalledWith(
       expect.any(Array),
-      [expect.objectContaining({ path: 'data/subscribes.yaml' })],
+      [
+        expect.objectContaining({ path: 'data/subscribes.yaml' }),
+        { path: customSub.path, content: nodeJson },
+      ],
+      { [customSub.path]: 'missing' },
     )
     expect(subscribesStore.subscribes.some((s) => s.id === 'sub-custom')).toBe(true)
+  })
+
+  it('new login does not inherit permanently busy rows', async () => {
+    setActivePinia(createPinia())
+    const s = useSubscribesStore()
+    const source = { ...subscription('a'), script: DefaultSubscribeScript }
+    s.subscribes = [{ ...source }]
+    vi.mocked(Requests).mockReset()
+    let released!: () => void
+    const fetching = new Promise<void>((resolve) => {
+      released = resolve
+    })
+    vi.mocked(ReadFile).mockImplementation(async (path) =>
+      path === SubscribesFilePath ? JSON.stringify([source]) : undefined!,
+    )
+    vi.mocked(Requests).mockImplementationOnce(async () => {
+      await fetching
+      throw new Error('unexpected network close')
+    })
+    let loggedIn = true
+    const batch = s.updateSelected(['a'], RequestProxyMode.None, undefined, () => loggedIn)
+    await vi.waitFor(() => expect(Requests).toHaveBeenCalled())
+    loggedIn = false
+    await s.setupSubscribes()
+    released()
+    await batch
+    expect(s.getSubscribeById('a')?.updating).not.toBe(true)
   })
 })

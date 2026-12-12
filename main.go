@@ -7,6 +7,7 @@ import (
 	"guiforcores/bridge"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
@@ -26,17 +27,32 @@ func main() {
 		return
 	}
 
+	if err := run(options); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+}
+
+func run(options cliOptions) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	lock, err := lockDataRoot(filepath.Join(filepath.Dir(exe), "data"))
+	if err != nil {
+		return err
+	}
+	if lock != nil {
+		defer lock.Close()
+	}
 	app := bridge.CreateApp(assets)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := bridge.RunHeadless(ctx, assets, app, bridge.HeadlessOptions{
+	return bridge.RunHeadless(ctx, assets, app, bridge.HeadlessOptions{
 		Listen: options.WebUIListen,
 		Token:  options.WebUIToken,
-	}); err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
-		os.Exit(1)
-	}
+	})
 }
 
 type cliOptions struct {

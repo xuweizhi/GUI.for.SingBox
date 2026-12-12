@@ -3,11 +3,12 @@ import { computed, ref } from 'vue'
 import { parse } from 'yaml'
 
 import {
+  CommitSubscriptionBatch,
   RefreshSubscriptionUsage,
   UpdateSubscriptionSettings,
 } from '@/bridge/browser/go/bridge/App'
 
-import { ReadFile, RemoveFile, WriteFile, Requests, GetSystemProxy } from '@/bridge'
+import { ReadFile, Requests, GetSystemProxy } from '@/bridge'
 import { DefaultSubscribeScript, SubscribesFilePath, NodeGroupsFilePath } from '@/constant/app'
 import { DefaultExcludeProtocols } from '@/constant/kernel'
 import { PluginTriggerEvent, RequestMethod, RequestProxyMode } from '@/enums/app'
@@ -23,7 +24,6 @@ import {
   isValidSubYAML,
   isValidBase64,
   stringifyNoFolding,
-  ignoredError,
   omitArray,
   asyncPool,
   eventBus,
@@ -40,12 +40,15 @@ import {
   SubscriptionEncryptionHeader,
   deepClone,
 } from '@/utils'
-import {
-  persistConfigFiles,
-  withConfigMutation,
-  parseResourceList,
-} from '@/utils/configPersistence'
+import { withConfigMutation, parseResourceList } from '@/utils/configPersistence'
 import { readAnnouncement } from '@/utils/subscriptionAlerts'
+import {
+  batchFields,
+  skipReason,
+  type BatchProgress,
+  type BatchReport,
+  type BatchRequest,
+} from '@/utils/subscriptionBatch'
 import {
   extractSubscriptionConfig,
   validateSubscriptionEntries,
@@ -55,6 +58,13 @@ import {
 import { changedSubscriptionIds, diffSubscription } from '@/utils/subscriptionDiff'
 
 import type { ConfigFileWrite } from '@/utils/fileTransaction'
+
+import {
+  readOptionalText,
+  revisionOf,
+  useResourceVersions,
+  type EditorSnapshot,
+} from './resourceVersions'
 
 // Some providers report only a subset, or omit the header on node updates.
 const usageFromHeader = (header: unknown) => {
@@ -74,9 +84,19 @@ export const useSubscribesStore = defineStore('subscribes', () => {
 
   const defaultOutboundIds = ['outbound-select', 'outbound-urltest']
 
+  const resources = useResourceVersions()
+  let session = 0
+  const stopSession = () => {
+    ++session
+    resources.endSession()
+    for (const s of subscribes.value) s.updating = false
+  }
   const setupSubscribes = async () => {
-    const data = await ignoredError(ReadFile, SubscribesFilePath)
-    subscribes.value = parseResourceList(data)
+    stopSession()
+    const active = session
+    const data = await readOptionalText(SubscribesFilePath)
+    if (active !== session) return
+    replaceSnapshot(data, false)
 
     await migrateSubscribes(subscribes.value, saveSubscribes)
   }
@@ -84,14 +104,24 @@ export const useSubscribesStore = defineStore('subscribes', () => {
   const serialize = (subscriptions: App.Subscription[]) =>
     stringifyNoFolding(omitArray(subscriptions, ['updating']))
   const saveSubscribes = () =>
-    withConfigMutation(() => WriteFile(SubscribesFilePath, serialize(subscribes.value)))
+    withConfigMutation(() => resources.write(SubscribesFilePath, serialize(subscribes.value)))
+
+  // Patches may also include changes from another editor. Publish the exact
+  // snapshot associated with the revision and keep in-flight downloads marked busy.
+  const replaceSnapshot = (raw?: string, keepBusy = true) => {
+    const records = parseResourceList<App.Subscription>(raw)
+    const busy = new Set(subscribes.value.filter((s) => s.updating).map((s) => s.id))
+    for (const record of records) record.updating = keepBusy && busy.has(record.id)
+    resources.track(SubscribesFilePath, raw)
+    subscribes.value = records
+  }
 
   const reloadFromDisk = (options: { emitChanges?: boolean } = {}) =>
     withConfigMutation(async () => {
-      const parsed = parseResourceList<App.Subscription>(await ReadFile(SubscribesFilePath))
-      if (!Array.isArray(parsed)) throw new Error('Subscriptions file must contain an array')
-      const ids = changedSubscriptionIds(subscribes.value, parsed)
-      subscribes.value = parsed
+      const data = await readOptionalText(SubscribesFilePath)
+      const previous = subscribes.value
+      replaceSnapshot(data)
+      const ids = changedSubscriptionIds(previous, subscribes.value)
       if (options.emitChanges) eventBus.emit('subscriptionsChange', { ids })
       return ids
     })
@@ -208,19 +238,14 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       const current = profiles.find((profile) => profile.id === profilesStore.currentProfile?.id)
       const changed = attachToCurrentProfile && addSubscribeToDefaultOutbounds(s, current)
       const content = serialize([...subscribes.value, s])
+      const files = [{ path: SubscribesFilePath, content }]
+      const deps: Record<string, string> = {}
       if (nodeContent !== undefined) {
-        await WriteFile(s.path, nodeContent)
+        files.push({ path: s.path, content: nodeContent })
+        deps[s.path] = 'missing'
       }
-      try {
-        if (changed)
-          await profilesStore.writeProfiles(profiles, [{ path: SubscribesFilePath, content }])
-        else await WriteFile(SubscribesFilePath, content)
-      } catch (error) {
-        if (nodeContent !== undefined) {
-          await ignoredError(RemoveFile, s.path)
-        }
-        throw error
-      }
+      if (changed) await profilesStore.writeProfiles(profiles, files, deps)
+      else await resources.persist(files, deps)
       subscribes.value.push(s)
       if (changed) publishProfiles(profiles)
       // A new HTTP subscription has no runtime nodes until its first successful refresh.
@@ -276,7 +301,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
             ? [{ path: NodeGroupsFilePath, content: stringifyNoFolding(groups) }]
             : []),
         ])
-      else await WriteFile(SubscribesFilePath, content)
+      else await resources.write(SubscribesFilePath, content)
       if (groupChanges.length) groupsStore.nodeGroups = groups
       groupChanges.forEach((id) => eventBus.emit('nodeGroupChange', { id }))
       subscribes.value.splice(idx, 1)
@@ -296,9 +321,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       )
       if (!Object.keys(changes).length) return
       await UpdateSubscriptionSettings(original.id, changes)
-      for (const [key, change] of Object.entries(changes)) {
-        Object.assign(current, { [key]: change.after })
-      }
+      replaceSnapshot(await ReadFile(SubscribesFilePath))
       if (Object.keys(changes).some((key) => key !== 'updatePolicy'))
         eventBus.emit('subscriptionChange', { id: original.id })
     })
@@ -306,15 +329,24 @@ export const useSubscribesStore = defineStore('subscribes', () => {
   const editSubscribe = (
     id: string,
     s: App.Subscription,
-    nodeChanges?: { content: string; assignments: { groupId: string; nodeId: string }[] },
+    nodeChanges?: {
+      snapshot: EditorSnapshot
+      content: string
+      assignments: { groupId: string; nodeId: string }[]
+    },
   ) =>
     withConfigMutation(async () => {
       const idx = subscribes.value.findIndex((v) => v.id === id)
       if (idx === -1) throw new Error(`${id} Not Found`)
       const previous = subscribes.value[idx]!
       if (nodeChanges) {
+        if (
+          previous.path !== s.path ||
+          resources.versions[SubscribesFilePath] !== nodeChanges.snapshot.metadata
+        )
+          throw new Error('Subscription changed while editing. Reopen the editor.')
         const before = previous.proxies.length
-          ? extractSubscriptionConfig(JSON.parse(await ReadFile(previous.path))).outbounds
+          ? extractSubscriptionConfig(JSON.parse(nodeChanges.snapshot.raw!)).outbounds
           : []
         const after = extractSubscriptionConfig(JSON.parse(nodeChanges.content)).outbounds
         s = {
@@ -355,25 +387,35 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         }
         if (changed.size)
           files.push({ path: NodeGroupsFilePath, content: stringifyNoFolding(groups) })
-        await persistConfigFiles(files)
+        await resources.persist(files, { [s.path]: revisionOf(nodeChanges.snapshot.raw) })
         if (changed.size) store.nodeGroups = groups
         for (const groupId of changed) eventBus.emit('nodeGroupChange', { id: groupId })
       } else {
-        await WriteFile(SubscribesFilePath, content)
+        await resources.write(SubscribesFilePath, content)
       }
       subscribes.value.splice(idx, 1, s)
       if (!nodeChanges || changedSubscriptionIds([previous], [s]).length)
         eventBus.emit('subscriptionChange', { id })
     })
 
-  const _doUpdateSub = async (s: App.Subscription, options: Partial<App.Subscription> = {}) => {
+  const _doUpdateSub = async (
+    s: App.Subscription,
+    options: Partial<App.Subscription> = {},
+    batch?: { onParsing: () => void },
+  ) => {
     s = deepClone(s)
     const expected = serialize([s])
     const originalPath = s.path
+    const sourcePath = s.type === 'File' ? s.url : undefined
     const previousMetadata = deepClone(s.proxies)
     const previousDns = deepClone(s.importedDns ?? null)
     const previousVersion = s.lastDiff?.version
-    const previousBody = await ignoredError(ReadFile, s.path)
+    const previousBody = await readOptionalText(s.path)
+    let sourceBody: string | undefined
+    const processedBefore =
+      s.type === 'File' && s.path === s.url
+        ? await readOptionalText(processedSubscriptionPath(s.id, s.url))
+        : undefined
     let previousOutbounds: Recordable[] = []
     if (previousBody) {
       try {
@@ -393,7 +435,8 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     }
 
     if (s.type === 'File') {
-      body = await ReadFile(s.url)
+      body = s.url === s.path && previousBody !== undefined ? previousBody : await ReadFile(s.url)
+      sourceBody = body
     }
 
     if (s.type === 'Http') {
@@ -447,6 +490,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       }
     }
 
+    batch?.onParsing()
     const jsonSubscription = isValidSubJson(body)
     if (jsonSubscription || isValidSubYAML(body)) {
       const parsed = jsonSubscription ? JSON.parse(body) : parse(body)
@@ -469,6 +513,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
 
     const pluginStore = usePluginsStore()
 
+    const encoded = typeof proxies[0]?.base64 === 'string'
     proxies = await pluginStore.onSubscribeTrigger(proxies, s)
     proxies = await normalizeSubscriptionProxies(proxies, {
       resolverTags: (importedDns || (preserveCachedDns ? s.importedDns : undefined))?.servers
@@ -476,6 +521,9 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         .filter((tag): tag is string => typeof tag === 'string'),
     })
 
+    // Arbitrary text can decode as URL-safe base64 without containing a single link.
+    // Do not replace a valid cache when the converter recognized nothing.
+    if (encoded && !proxies.length) throw new Error('No valid subscription links')
     if (proxies.some((proxy) => proxy.name && !proxy.tag) || proxies[0]?.base64) {
       throw 'You need to install the [节点转换] plugin first'
     }
@@ -556,7 +604,19 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       s.type === 'File' && s.url === s.path
         ? []
         : [{ path: s.path, content: JSON.stringify(nodes, null, 2) }]
-    return { subscription: s, cache, expected, originalPath, previousBody }
+    const dependencies: Record<string, string> = { [originalPath]: revisionOf(previousBody) }
+    if (sourcePath) dependencies[sourcePath] = revisionOf(sourceBody)
+    if (s.path !== originalPath) dependencies[s.path] = revisionOf(processedBefore)
+    return {
+      subscription: s,
+      cache,
+      dependencies,
+      expected,
+      originalPath,
+      previousBody,
+      sourceBody,
+      processedBefore,
+    }
   }
 
   const assertUnchanged = async (
@@ -567,7 +627,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     if (
       !current ||
       serialize([current]) !== prepared.expected ||
-      (await ignoredError(ReadFile, prepared.originalPath)) !== prepared.previousBody
+      (await readOptionalText(prepared.originalPath)) !== prepared.previousBody
     )
       throw new Error('Subscription changed while updating; retry the refresh')
     return current
@@ -583,12 +643,13 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         subscription.requestProxyMode,
         subscription.customProxy,
       )
-      const { reported, ...usage } = await RefreshSubscriptionUsage(id, proxy, getUserAgent())
-      if (reported) Object.assign(subscription, usage)
+      const { reported } = await RefreshSubscriptionUsage(id, proxy, getUserAgent())
+      if (reported) replaceSnapshot(await ReadFile(SubscribesFilePath))
       return reported
     })
 
   const updateSubscribe = async (id: string, options: Partial<App.Subscription> = {}) => {
+    const active = session
     const s = subscribes.value.find((v) => v.id === id)
     if (!s) throw id + ' Not Found'
     if (s.disabled) throw s.name + ' Disabled'
@@ -597,13 +658,15 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       const prepared = await _doUpdateSub(s, options)
       await withConfigMutation(async () => {
         const current = await assertUnchanged(id, prepared)
+        if (active !== session) throw new Error('Session changed')
         const next = subscribes.value.map((value) =>
           value.id === id ? prepared.subscription : value,
         )
-        await persistConfigFiles([
-          ...prepared.cache,
-          { path: SubscribesFilePath, content: serialize(next) },
-        ])
+        await resources.persist(
+          [...prepared.cache, { path: SubscribesFilePath, content: serialize(next) }],
+          prepared.dependencies,
+        )
+        if (active !== session) return
         const changed = changedSubscriptionIds([current], [prepared.subscription]).length > 0
         Object.assign(current, prepared.subscription)
         if (changed) eventBus.emit('subscriptionChange', { id })
@@ -613,16 +676,18 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     } finally {
       s.updating = false
       const current = subscribes.value.find((subscription) => subscription.id === id)
-      if (current) current.updating = false
+      if (current && active === session) current.updating = false
     }
     return `Subscription [${s.name}] updated successfully.`
   }
 
   const updateSubscribes = async (options: { throwOnFailure?: boolean } = {}) => {
+    const active = session
     const prepared = new Map<string, Awaited<ReturnType<typeof _doUpdateSub>>>()
     const update = async (s: App.Subscription) => {
       const result = { ok: true, id: s.id, name: s.name, result: '' }
       try {
+        if (active !== session) throw new Error('Session changed')
         s.updating = true
         prepared.set(s.id, await _doUpdateSub(s))
         result.result = `Subscription [${s.name}] updated successfully.`
@@ -631,6 +696,8 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         result.result = `Failed to update subscription [${s.name}]. Reason: ${error.message || error}`
       } finally {
         s.updating = false
+        const current = getSubscribeById(s.id)
+        if (current && active === session) current.updating = false
       }
       return result
     }
@@ -641,12 +708,25 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     )
     if (prepared.size)
       await withConfigMutation(async () => {
-        for (const [id, value] of prepared) await assertUnchanged(id, value)
+        const dependencies: Record<string, string> = Object.create(null)
+        for (const [id, value] of prepared) {
+          await assertUnchanged(id, value)
+          for (const [path, revision] of Object.entries(value.dependencies)) {
+            if (dependencies[path] && dependencies[path] !== revision)
+              throw new Error('Subscription changed while updating')
+            dependencies[path] = revision
+          }
+        }
+        if (active !== session) throw new Error('Session changed')
         const next = subscribes.value.map((s) => prepared.get(s.id)?.subscription || s)
-        await persistConfigFiles([
-          ...[...prepared.values()].flatMap((value) => value.cache),
-          { path: SubscribesFilePath, content: serialize(next) },
-        ])
+        await resources.persist(
+          [
+            ...[...prepared.values()].flatMap((value) => value.cache),
+            { path: SubscribesFilePath, content: serialize(next) },
+          ],
+          dependencies,
+        )
+        if (active !== session) return
         const changed = changedSubscriptionIds(subscribes.value, next)
         subscribes.value.forEach((s) => {
           const updated = prepared.get(s.id)
@@ -660,6 +740,130 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       if (failed.length) throw new Error(failed.map((item) => item.result).join('\n'))
     }
     return output
+  }
+
+  const updateSelected = async (
+    ids: string[],
+    requestProxyMode?: App.RequestProxyMode,
+    progress?: BatchProgress,
+    sessionValid = () => true,
+  ): Promise<BatchReport> => {
+    const started = session
+    const isCurrent = () => started === session && sessionValid()
+    const revision = resources.versions[SubscribesFilePath]!
+    const report: BatchReport = { batchId: sampleID(), items: [], changedIds: [] }
+    const work = new Map<string, App.Subscription>()
+    for (const id of new Set(ids)) {
+      const sub = getSubscribeById(id)
+      const reason = skipReason(sub)
+      report.items.push({ id, state: reason ? 'skipped' : 'failed', reason, retryable: false })
+      if (sub && !reason) work.set(id, sub)
+    }
+    const prepared = new Map<string, Awaited<ReturnType<typeof _doUpdateSub>>>()
+    const requests = new Map<string, BatchRequest['items'][number]>()
+    let completed = 0
+    progress?.('preparing', 0, work.size)
+    for (const sub of work.values()) sub.updating = true
+    try {
+      const active = report.items.filter((item) => work.has(item.id))
+      await asyncPool(5, active, async (item) => {
+        let parsing = false
+        try {
+          if (!isCurrent()) {
+            item.reason = 'session'
+            return
+          }
+          const original = deepClone(work.get(item.id)!)
+          progress?.('fetching', completed, work.size)
+          const result = await _doUpdateSub(
+            original,
+            { requestProxyMode },
+            {
+              onParsing: () => {
+                parsing = true
+                progress?.('parsing', completed, work.size)
+              },
+            },
+          )
+          const fields = batchFields(original, result.subscription)
+          if (!fields) {
+            item.reason = 'unsupported'
+            return
+          }
+          const previous = revisionOf(result.previousBody)
+          requests.set(item.id, {
+            id: item.id,
+            fields,
+            previous,
+            source: original.type === 'File' ? revisionOf(result.sourceBody) : undefined,
+            target:
+              result.originalPath === result.subscription.path
+                ? previous
+                : revisionOf(result.processedBefore),
+            cache: result.cache[0]?.content,
+          })
+          prepared.set(item.id, result)
+        } catch {
+          item.reason = parsing ? 'parse' : 'request'
+          item.retryable = true
+        } finally {
+          completed++
+        }
+      })
+      if (!prepared.size || !isCurrent()) return report
+      const ready = active.filter((item) => prepared.has(item.id))
+      const failCommit = (code: string) => {
+        for (const item of ready) {
+          item.reason = code
+          item.state = code === 'conflict' ? 'conflict' : 'failed'
+          item.retryable = code === 'save'
+        }
+      }
+      progress?.('saving', completed, work.size)
+      await withConfigMutation(async () => {
+        if (!isCurrent()) return failCommit('session')
+        if (resources.versions[SubscribesFilePath] !== revision) return failCommit('conflict')
+        try {
+          for (const [id, result] of prepared) await assertUnchanged(id, result)
+        } catch {
+          return failCommit('conflict')
+        }
+        if (!isCurrent()) return failCommit('session')
+        const response = await CommitSubscriptionBatch({
+          batchId: report.batchId,
+          revision,
+          items: ready.map((item) => requests.get(item.id)!),
+        }).catch(() => undefined)
+        if (!isCurrent() || !response) return failCommit('unknown')
+        if (!response.ok) return failCommit(response.code)
+        if (!response.revision || ready.some((item) => !response.diffs?.[item.id]?.version))
+          return failCommit('unknown')
+        for (const item of ready) {
+          const next = prepared.get(item.id)!.subscription
+          next.lastDiff = response.diffs[item.id]!
+          item.diff = next.lastDiff
+          const current = getSubscribeById(item.id)!
+          const changed = changedSubscriptionIds([current], [next]).length > 0
+          item.state = changed ? 'updated' : 'unchanged'
+          if (changed) report.changedIds.push(item.id)
+          Object.assign(current, next)
+        }
+        resources.versions[SubscribesFilePath] = response.revision
+        if (report.changedIds.length)
+          eventBus.emit('subscriptionsChange', {
+            ids: report.changedIds,
+            deferApply: ready.length !== report.items.length,
+          })
+      })
+      return report
+    } finally {
+      for (const [id, sub] of work) {
+        sub.updating = false
+        const current = getSubscribeById(id)
+        if (current && isCurrent()) current.updating = false
+      }
+      progress?.('done', completed, work.size)
+    }
   }
 
   const getSubscribeById = (id: string) => subscribes.value.find((v) => v.id === id)
@@ -706,6 +910,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
   return {
     subscribes,
     setupSubscribes,
+    stopSession,
     reloadFromDisk,
     saveSubscribes,
     addSubscribe,
@@ -717,6 +922,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     updateSubscribe,
     refreshUsage,
     updateSubscribes,
+    updateSelected,
     getSubscribeById,
     importSubscribe,
     getSubscribeTemplate,

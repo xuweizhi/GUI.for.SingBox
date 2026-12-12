@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -43,9 +42,10 @@ const (
 )
 
 type HeadlessRuntime struct {
-	shutdown     chan struct{}
-	shutdownOnce sync.Once
-	listenAddr   string
+	recoveredUpgrade bool
+	shutdown         chan struct{}
+	shutdownOnce     sync.Once
+	listenAddr       string
 }
 
 type HeadlessOptions struct {
@@ -54,8 +54,9 @@ type HeadlessOptions struct {
 }
 
 type rpcRequest struct {
-	Method string            `json:"method"`
-	Args   []json.RawMessage `json:"args"`
+	identity *webIdentity
+	Method   string            `json:"method"`
+	Args     []json.RawMessage `json:"args"`
 }
 
 type clientEmitRequest struct {
@@ -65,10 +66,6 @@ type clientEmitRequest struct {
 
 type sessionRequest struct {
 	Token string `json:"token"`
-}
-
-type headlessAuth struct {
-	token string
 }
 
 func RunHeadless(ctx context.Context, assets embed.FS, app *App, options HeadlessOptions) error {
@@ -93,7 +90,18 @@ func RunHeadless(ctx context.Context, assets embed.FS, app *App, options Headles
 	}
 
 	auth := &headlessAuth{token: token}
+	lifetime, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go auth.sweep(lifetime)
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /__webui/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if lifetime.Err() != nil {
+			w.WriteHeader(503)
+			return
+		}
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
+	})
 	mux.Handle(webUISessionEndpoint, sameOriginOnly(http.HandlerFunc(auth.handleSession)))
 	mux.Handle(backupEndpoint, sameOriginOnly(auth.wrap(http.HandlerFunc(app.handleBackup))))
 	mux.Handle(webUIRPCEndpoint, sameOriginOnly(auth.wrap(http.HandlerFunc(app.handleRPCCall))))
@@ -119,11 +127,15 @@ func RunHeadless(ctx context.Context, assets embed.FS, app *App, options Headles
 	}
 
 	app.Ctx = ctx
+	defer app.operations().shutdown()
 	app.Headless = &HeadlessRuntime{
 		shutdown:   make(chan struct{}),
 		listenAddr: listener.Addr().String(),
 	}
-	if handled, recoveryErr := app.recoverCoreApply(); recoveryErr != nil {
+	_, pendingUpgrade := os.Stat(resolvePath(upgradeJournal))
+	app.Headless.recoveredUpgrade = !os.IsNotExist(pendingUpgrade)
+	cleanupSubscriptionStage()
+	if handled, recoveryErr := app.recoverCoreState(); recoveryErr != nil {
 		log.Printf("Core recovery paused: %v", recoveryErr)
 	} else if !handled {
 		if err := app.startHeadlessCoreIfNeeded(); err != nil {
@@ -133,7 +145,9 @@ func RunHeadless(ctx context.Context, assets embed.FS, app *App, options Headles
 	app.statistics = newStatisticsService(resolvePath("data"))
 	stopStatistics := app.statistics.start(ctx, app.statisticsSnapshot)
 	defer stopStatistics()
-	if err := app.StartScheduledTaskWorker(); err != nil {
+	if err := checkCoreRecovery(); err != nil {
+		log.Printf("Scheduled task worker paused for recovery")
+	} else if err := app.StartScheduledTaskWorker(); err != nil {
 		log.Printf("Scheduled task worker unavailable: %v", err)
 	}
 
@@ -200,9 +214,14 @@ func (a *App) handleRPCCall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	req.identity, _ = r.Context().Value(sessionKey{}).(*webIdentity)
+	req.identity.touch(req.Method)
 	if rpcRequiresBackupLock(req.Method) {
 		backupRPCMu.RLock()
 		defer backupRPCMu.RUnlock()
+	}
+	if r.Context().Err() != nil {
+		return
 	}
 	result, err := a.dispatchRPCCall(req)
 	if err != nil {
@@ -221,7 +240,9 @@ var errUnknownRPCMethod = errors.New("unknown RPC method")
 
 func rpcRequiresBackupLock(method string) bool {
 	switch method {
-	case "AbsolutePath",
+	case "ListOperations", "GetOperation", "CancelOperation", "GetNodeProbeResult", "GetRuntimeStatus",
+		"ListWebSessions", "RevokeWebSession", "RevokeOtherWebSessions", "GetCoreRelease",
+		"PrepareCoreUpgrade", "ApplyCoreUpgrade", "RollbackCoreUpgrade", "AbsolutePath",
 		"CoreStartTime",
 		"Exec",
 		"ExecBackground",
@@ -255,6 +276,34 @@ func rpcRequiresBackupLock(method string) bool {
 
 func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 	switch req.Method {
+	case "GetCoreRelease", "GetCoreUpgradeStatus", "PrepareCoreUpgrade", "ApplyCoreUpgrade", "RollbackCoreUpgrade":
+		return a.upgradeRPC(req)
+	case "CopyFile", "Download", "Exec", "ExecBackground", "ApplyCoreCandidate", "StopOwnedCore",
+		"KillProcess", "MakeDir", "MoveFile", "CommitSubscriptionBatch", "RefreshSubscriptionUsage",
+		"UpdateSubscriptionSettings", "ReloadScheduledTaskWorker", "RemoveFile", "RestartApp",
+		"RunScheduledTaskWorker", "UnzipGZFile", "UnzipTarGZFile", "UnzipZIPFile", "WriteFile":
+		if !a.maintenance.TryRLock() {
+			return nil, errors.New("core maintenance in progress")
+		}
+		defer a.maintenance.RUnlock()
+		if _, err := os.Stat(resolvePath(upgradeJournal)); !os.IsNotExist(err) {
+			return nil, errors.New("unfinished core upgrade requires attention")
+		}
+	}
+	switch req.Method {
+	case "StartNodeProbe", "GetNodeProbeResult", "GetProbeOptions":
+		return a.probeRPC(req)
+	case "ListOperations", "GetOperation", "CancelOperation":
+		return a.operations().rpc(req)
+	case "ListWebSessions", "RevokeWebSession", "RevokeOtherWebSessions":
+		return req.identity.sessionsRPC(req)
+	case "GetRuntimeStatus":
+		coreStartMu.Lock()
+		running := a.sameCoreProcess()
+		coreStartMu.Unlock()
+		_, pending := os.Stat(resolvePath(applyJournal))
+		_, upgrade := os.Stat(resolvePath("data/.core-upgrade/pending.json"))
+		return map[string]bool{"recoveredUpgrade": a.Headless != nil && a.Headless.recoveredUpgrade, "running": running, "worker": a.taskWorker().info().Available, "recovery": !os.IsNotExist(pending) || !os.IsNotExist(upgrade)}, nil
 	case "AbsolutePath":
 		var value string
 		if err := decodeRPCArgs(req.Args, &value); err != nil {
@@ -511,6 +560,18 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 			return nil, err
 		}
 		return a.ReadFile(filePath, options), nil
+	case "SubscriptionProbeTargets":
+		var probe batchProbeRequest
+		if err := decodeRPCArgs(req.Args, &probe); err != nil {
+			return nil, err
+		}
+		return a.subscriptionProbeTargets(probe)
+	case "CommitSubscriptionBatch":
+		var batch subscriptionBatchRequest
+		if err := decodeRPCArgs(req.Args, &batch); err != nil {
+			return nil, err
+		}
+		return commitSubscriptionBatch(batch), nil
 	case "RefreshSubscriptionUsage":
 		var id, proxy, userAgent string
 		if err := decodeRPCArgs(req.Args, &id, &proxy, &userAgent); err != nil {
@@ -572,11 +633,17 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 		if err := decodeRPCArgs(req.Args, &probe); err != nil {
 			return nil, err
 		}
+		if req.identity != nil {
+			return a.probeExitContext(req.identity.ctx, probe), nil
+		}
 		return a.probeExit(probe), nil
 	case "ProbeDNS":
 		var probe dnsProbeRequest
 		if err := decodeRPCArgs(req.Args, &probe); err != nil {
 			return nil, err
+		}
+		if req.identity != nil {
+			return probeDNSContext(req.identity.ctx, probe), nil
 		}
 		return probeDNS(probe), nil
 	case "TcpPing":
@@ -751,7 +818,7 @@ func (a *App) handleCoreProxy(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	for key, values := range resp.Header {
-		if strings.HasPrefix(strings.ToLower(key), "access-control-") {
+		if strings.EqualFold(key, "Set-Cookie") || strings.EqualFold(key, webUIAuthHeader) || strings.HasPrefix(strings.ToLower(key), "access-control-") {
 			continue
 		}
 		for _, value := range values {
@@ -796,99 +863,10 @@ func (a *App) handleCoreWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 	go proxyWebSocketMessages(clientConn, backendConn, errCh)
 	go proxyWebSocketMessages(backendConn, clientConn, errCh)
 
-	<-errCh
-}
-
-func (a *headlessAuth) tokenMatches(candidate string) bool {
-	return subtle.ConstantTimeCompare([]byte(candidate), []byte(a.token)) == 1
-}
-
-func (a *headlessAuth) wrap(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorize(w, r) {
-			return
-		}
-		if a.tokenMatches(strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))) {
-			r.Header.Del("Authorization")
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (a *headlessAuth) authorize(w http.ResponseWriter, r *http.Request) bool {
-	matched := false
-	if cookie, err := r.Cookie(webUITokenCookie); err == nil && a.tokenMatches(cookie.Value) {
-		matched = true
+	select {
+	case <-errCh:
+	case <-r.Context().Done():
 	}
-	if !matched && a.tokenMatches(strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))) {
-		matched = true
-	}
-
-	if !matched {
-		w.Header().Set(webUIAuthHeader, "required")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return false
-	}
-
-	a.setSessionCookie(w, r)
-	return true
-}
-
-func (a *headlessAuth) handleSession(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		if !a.authorize(w, r) {
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	case http.MethodPost:
-		if !hasJSONContentType(r) {
-			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
-		var request sessionRequest
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		candidate := strings.TrimSpace(request.Token)
-		if subtle.ConstantTimeCompare([]byte(candidate), []byte(a.token)) != 1 {
-			w.Header().Set(webUIAuthHeader, "required")
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-		a.setSessionCookie(w, r)
-		w.WriteHeader(http.StatusNoContent)
-	case http.MethodDelete:
-		http.SetCookie(w, &http.Cookie{
-			Name:     webUITokenCookie,
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			Expires:  time.Unix(1, 0),
-			HttpOnly: true,
-			Secure:   requestIsHTTPS(r),
-			SameSite: http.SameSiteStrictMode,
-		})
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		w.Header().Set("Allow", "GET, POST, DELETE")
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
-func (a *headlessAuth) setSessionCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     webUITokenCookie,
-		Value:    a.token,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   requestIsHTTPS(r),
-		SameSite: http.SameSiteStrictMode,
-	})
 }
 
 func sameOriginOnly(next http.Handler) http.Handler {

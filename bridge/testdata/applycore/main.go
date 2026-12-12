@@ -8,7 +8,13 @@ import (
 	"os"
 )
 
+var version = "1.0.0"
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println("sing-box version", version)
+		return
+	}
 	path := ""
 	for i, arg := range os.Args {
 		if arg == "-c" && i+1 < len(os.Args) {
@@ -33,7 +39,7 @@ func main() {
 	if os.Args[1] == "check" {
 		return
 	}
-	if config.Mode == "broken" {
+	if config.Mode == "broken" || version == "2.0.0" {
 		os.Exit(3)
 	}
 	http.HandleFunc("/configs", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"mode":"rule"}`) })

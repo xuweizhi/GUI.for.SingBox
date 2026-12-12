@@ -147,6 +147,30 @@ describe('kernel staged configuration integration', () => {
     mocks.remove.mockResolvedValue(undefined)
   })
 
+  it.each([true, false])(
+    'preserves pending edits across a maintenance restart (exit first=%s)',
+    async (exitFirst) => {
+      const store = useKernelApiStore()
+      store.running = true
+      store.pid = 123
+      mocks.handlers.get('profileChange')!({ id: 'profile' })
+      await nextTick()
+      expect(store.needRestart).toBe(true)
+      if (exitFirst) {
+        vi.mocked(FindOwnedCore).mockResolvedValueOnce(0)
+        await store.syncManagedCore()
+        expect(store.running).toBe(false)
+      }
+      mocks.autoRestart = true
+      vi.mocked(FindOwnedCore).mockResolvedValueOnce(234)
+      await store.syncManagedCore()
+      await nextTick()
+      expect(CoreApplySnapshot).not.toHaveBeenCalled()
+      expect(store.pid).toBe(234)
+      expect(store.needRestart).toBe(true)
+    },
+  )
+
   it('review: a profile edit still restarts after a no-op save-only task', async () => {
     mocks.autoRestart = true
     const store = useKernelApiStore()
@@ -157,6 +181,23 @@ describe('kernel staged configuration integration', () => {
     mocks.handlers.get('profileChange')!({ id: 'profile' })
     await nextTick()
     expect(CoreApplySnapshot).toHaveBeenCalled()
+  })
+
+  it('defers application of partial updates and keeps other pending edits pending', async () => {
+    mocks.autoRestart = true
+    mocks.profile.outbounds = [{ outbounds: [{ type: 'Subscription', id: 's' }] }] as App.Outbound[]
+    const store = useKernelApiStore()
+    store.running = true
+    store.pid = 123
+    const notify = mocks.handlers.get('subscriptionsChange')!
+    notify({ ids: ['unused'], deferApply: true })
+    expect(store.needRestart).toBe(false)
+    notify({ ids: ['s'], deferApply: true })
+    await nextTick()
+    notify({ ids: ['s'], deferApply: false })
+    await nextTick()
+    expect(store.needRestart).toBe(true)
+    expect(CoreApplySnapshot).not.toHaveBeenCalled()
   })
 
   it('keeps relevant save-only changes pending without restarting', async () => {

@@ -74,21 +74,15 @@ func (a *App) WriteFile(path string, content string, options IOOptions) (result 
 		return FlagResult{false, err.Error()}
 	}
 
-	if len(options.Related) > 0 && (fullPath != resolvePath(profilesFilePath) || options.ExpectedSHA256 == "" || options.Range != "" || options.Mode != Text) {
-		return FlagResult{false, "related configuration writes require a versioned profile update"}
+	files, err := prepareRelatedUpdates(fullPath, data, options)
+	if err != nil {
+		return FlagResult{false, err.Error()}
 	}
 	if options.Range == "" {
 		if fullPath == resolvePath(profilesFilePath) {
 			if err := snapshotBeforeProfileChange(resolvePath("data"), data); err != nil {
 				return FlagResult{false, err.Error()}
 			}
-		}
-		files := make([]fileUpdate, 0, len(options.Related))
-		for _, related := range options.Related {
-			if related.Path != subscribesFilePath && related.Path != "data/node-groups.yaml" {
-				return FlagResult{false, "invalid related profile configuration file"}
-			}
-			files = append(files, fileUpdate{resolvePath(related.Path), []byte(related.Content)})
 		}
 		if err := commitFileUpdates(files, func() error { return atomicWriteFile(fullPath, data, 0o600) }); err != nil {
 			return FlagResult{false, err.Error()}

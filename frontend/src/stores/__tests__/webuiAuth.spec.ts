@@ -46,17 +46,18 @@ describe('webui auth store', () => {
     replace.mockReset()
   })
 
-  it('hydrates a persisted token from localStorage', () => {
+  it('removes the legacy token from localStorage', () => {
     localStorage.setItem('gfs.webui.token', 'saved-token')
 
     const store = useWebuiAuthStore()
     store.hydrate()
 
-    expect(store.token).toBe('saved-token')
+    expect(store.token).toBe('')
+    expect(localStorage.getItem('gfs.webui.token')).toBeNull()
     expect(store.status).toBe('idle')
   })
 
-  it('persists token after successful verification', async () => {
+  it('discards token after successful verification', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -77,7 +78,7 @@ describe('webui auth store', () => {
     })
     expect(passed).toBe(true)
     expect(store.status).toBe('authenticated')
-    expect(localStorage.getItem('gfs.webui.token')).toBe('next-token')
+    expect(localStorage.getItem('gfs.webui.token')).toBeNull()
   })
 
   it('authenticates an existing cookie session without resubmitting a token', async () => {
@@ -127,7 +128,7 @@ describe('webui auth store', () => {
     )
 
     const store = useWebuiAuthStore()
-    store.setToken('stale-token')
+    localStorage.setItem('gfs.webui.token', 'stale-token')
     const passed = await store.verifyToken('next-token')
 
     expect(passed).toBe(false)
@@ -139,7 +140,7 @@ describe('webui auth store', () => {
 
   it('clears token and stores an invalid-token reason on unauthorized reset', async () => {
     const store = useWebuiAuthStore()
-    store.setToken('stale-token')
+    localStorage.setItem('gfs.webui.token', 'stale-token')
 
     await store.handleUnauthorized()
 
@@ -166,7 +167,7 @@ describe('webui auth store', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 204 })
     vi.stubGlobal('fetch', fetchMock)
     const store = useWebuiAuthStore()
-    store.setToken('logout-token')
+    localStorage.setItem('gfs.webui.token', 'logout-token')
 
     await store.logout()
 
@@ -210,7 +211,7 @@ describe('webui auth store', () => {
     expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(true)
     resolveOld({ ok: false, status: 401 })
     expect(await old).toBe(false)
-    expect(store.token).toBe('new')
+    expect(store.token).toBe('')
     expect(store.status).toBe('authenticated')
   })
 

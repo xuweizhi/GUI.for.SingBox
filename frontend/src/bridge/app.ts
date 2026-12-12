@@ -7,6 +7,8 @@ import {
 
 import { sampleID } from '@/utils'
 
+export const CommitSubscriptionBatch = Bridge.CommitSubscriptionBatch
+export const SubscriptionProbeTargets = Bridge.SubscriptionProbeTargets
 export const GetStatisticsStatus = Bridge.GetStatisticsStatus
 export const QueryStatistics = Bridge.QueryStatistics
 export const SetStatisticsOptions = Bridge.SetStatisticsOptions

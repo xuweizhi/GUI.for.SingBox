@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { VueDraggable } from 'vue-draggable-plus'
 
 import { FileExists, ReadFile, WriteFile } from '@/bridge'
+import { NodeGroupsFilePath, SubscribesFilePath } from '@/constant/app'
 import { DefaultNodeGroup } from '@/constant/nodeGroup'
 import { useNodeGroupsStore, useSubscribesStore } from '@/stores'
 import { message } from '@/utils'
@@ -68,6 +69,12 @@ const mountEditor = () => {
     },
   })
 }
+const committedFile = (path: string) => {
+  expect(WriteFile).toHaveBeenCalledTimes(1)
+  const [root, , options] = vi.mocked(WriteFile).mock.calls[0]!
+  expect(root).toBe(SubscribesFilePath)
+  return options!.Related!.find((file) => file.path === path)!.content
+}
 const click = (view: ReturnType<typeof mountEditor>, label: string) =>
   view
     .findAll('button')
@@ -109,10 +116,11 @@ describe('subscription node editor', () => {
     expect(WriteFile).not.toHaveBeenCalled()
     await (view.vm as any).modalSlots.submit().props.onClick()
     const sub = useSubscribesStore().subscribes[0]!
-    expect(
-      JSON.parse(vi.mocked(WriteFile).mock.calls.find(([path]) => path === sub.path)![1]),
-    ).toEqual([{ tag: 'Example', type: 'http', server: 'new' }])
+    expect(JSON.parse(committedFile(sub.path))).toEqual([
+      { tag: 'Example', type: 'http', server: 'new' },
+    ])
     expect(sub.proxies[0]!.id).not.toBe('old')
+    expect(committedFile(NodeGroupsFilePath)).toContain(sub.proxies[0]!.id)
     expect(useNodeGroupsStore().nodeGroups[0]!.members[0]?.node_id).toBe(sub.proxies[0]!.id)
     view.unmount()
   })
@@ -130,9 +138,7 @@ describe('subscription node editor', () => {
     await flushPromises()
     await (view.vm as any).modalSlots.submit().props.onClick()
     const sub = useSubscribesStore().subscribes[0]!
-    const written = JSON.parse(
-      vi.mocked(WriteFile).mock.calls.find(([path]) => path === sub.path)![1],
-    )
+    const written = JSON.parse(committedFile(sub.path))
     expect(written).toContainEqual({
       type: 'socks',
       tag: 'MySocks5',

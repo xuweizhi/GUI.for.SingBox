@@ -1,6 +1,8 @@
 import { flushPromises } from '@vue/test-utils'
 import { expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({ subscriptions: vi.fn(), tasks: vi.fn(), order: [] as string[] }))
+const status = vi.hoisted(() => vi.fn().mockResolvedValue({ recovery: false }))
+vi.mock('@/bridge/browser/go/bridge/App', () => ({ GetRuntimeStatus: status }))
 vi.mock('@/bridge', () => ({ IsStartup: vi.fn().mockResolvedValue(false) }))
 vi.mock('@/utils', () => ({ message: { error: vi.fn() }, sleep: vi.fn() }))
 vi.mock('@/stores', () => ({
@@ -33,4 +35,14 @@ it('waits for dependency stores before initializing scheduled tasks', async () =
   finish()
   expect(await initialized).toBe(true)
   expect(mocks.tasks).toHaveBeenCalledOnce()
+})
+
+it('shows read-only recovery without migrations, worker reload or startup', async () => {
+  vi.clearAllMocks()
+  status.mockResolvedValueOnce({ recovery: true })
+  const bootstrap = useAppBootstrap()
+  expect(await bootstrap.initialize()).toBe(true)
+  expect(bootstrap.recovery.value).toBe(true)
+  expect(mocks.subscriptions).not.toHaveBeenCalled()
+  expect(mocks.tasks).not.toHaveBeenCalled()
 })

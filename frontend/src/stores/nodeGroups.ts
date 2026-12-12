@@ -1,11 +1,9 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { parse } from 'yaml'
 
-import { ReadFile, WriteFile } from '@/bridge'
-import { NodeGroupsFilePath } from '@/constant/app'
+import { NodeGroupsFilePath, SubscribesFilePath } from '@/constant/app'
 import { DefaultNodeGroup } from '@/constant/nodeGroup'
-import { withConfigMutation } from '@/utils/configPersistence'
+import { withConfigMutation, parseResourceList } from '@/utils/configPersistence'
 import { eventBus } from '@/utils/eventBus'
 import {
   findNodeGroupGraphIssues,
@@ -15,9 +13,11 @@ import {
   resolveNodeGroup,
   type NodeGroupDependency,
 } from '@/utils/nodeGroup'
-import { deepClone, ignoredError, stringifyNoFolding } from '@/utils/others'
+import { deepClone, stringifyNoFolding } from '@/utils/others'
+import { regionRuleKey } from '@/utils/regionGroups'
 
 import { useProfilesStore } from './profiles'
+import { readOptionalText, useResourceVersions } from './resourceVersions'
 import { useSubscribesStore } from './subscribes'
 
 export class NodeGroupInUseError extends Error {
@@ -112,18 +112,17 @@ export const validateNodeGroup = (
 export const useNodeGroupsStore = defineStore('nodeGroups', () => {
   const nodeGroups = ref<App.NodeGroup[]>([])
 
+  const resources = useResourceVersions()
   const setupNodeGroups = async () => {
-    const data = await ignoredError(ReadFile, NodeGroupsFilePath)
-    if (!data) {
-      nodeGroups.value = []
-      return
-    }
-    const parsed = parse(data)
-    nodeGroups.value = Array.isArray(parsed) ? parsed.map(normalizeNodeGroup) : []
+    const data = await readOptionalText(NodeGroupsFilePath)
+    nodeGroups.value = parseResourceList<App.NodeGroup>(data).map(normalizeNodeGroup)
+    resources.track(NodeGroupsFilePath, data)
   }
 
   const saveNodeGroups = () =>
-    withConfigMutation(() => WriteFile(NodeGroupsFilePath, stringifyNoFolding(nodeGroups.value)))
+    withConfigMutation(() =>
+      resources.write(NodeGroupsFilePath, stringifyNoFolding(nodeGroups.value)),
+    )
 
   const getNodeGroupById = (id: string) => nodeGroups.value.find((group) => group.id === id)
 
@@ -143,8 +142,64 @@ export const useNodeGroupsStore = defineStore('nodeGroups', () => {
     withConfigMutation(async () => {
       const next = normalizeNodeGroup(group)
       validateNodeGroup(next, nodeGroups.value, useSubscribesStore().subscribes)
-      await WriteFile(NodeGroupsFilePath, stringifyNoFolding([...nodeGroups.value, next]))
+      await resources.write(NodeGroupsFilePath, stringifyNoFolding([...nodeGroups.value, next]))
       nodeGroups.value.push(next)
+      eventBus.emit('nodeGroupChange', { id: next.id })
+    })
+
+  const addNodeGroups = (
+    drafts: App.NodeGroup[],
+    expected: { groups: string; subscriptions: string },
+    allowCopies: string[] = [],
+  ) =>
+    withConfigMutation(async () => {
+      if (
+        expected.groups !== resources.versions[NodeGroupsFilePath] ||
+        expected.subscriptions !== resources.versions[SubscribesFilePath]
+      )
+        throw new Error('stale')
+      const next = [...nodeGroups.value]
+      const subscriptions = useSubscribesStore().subscribes
+      for (const draft of drafts) {
+        const group = normalizeNodeGroup(draft)
+        validateNodeGroup(group, next, subscriptions)
+        if (next.some((item) => item.name.trim() === group.name.trim()))
+          throw new Error('duplicate')
+        if (
+          !allowCopies.includes(group.id) &&
+          next.some((item) => regionRuleKey(item) === regionRuleKey(group))
+        )
+          throw new Error('duplicate')
+        if (!resolveNodeGroup(group, subscriptions).nodes.length) throw new Error('empty')
+        next.push(group)
+      }
+      if (!drafts.length) return
+      await resources.write(NodeGroupsFilePath, stringifyNoFolding(next), {
+        [SubscribesFilePath]: expected.subscriptions,
+      })
+      nodeGroups.value = next
+    })
+
+  // Only the membership exceptions change. No profile renames or cache writes.
+  const excludeInspectedNode = (group: App.NodeGroup, expected: Record<string, string>) =>
+    withConfigMutation(async () => {
+      const i = nodeGroups.value.findIndex((g) => g.id === group.id && g.mode === 'filter')
+      if (
+        i < 0 ||
+        expected[NodeGroupsFilePath] !== resources.versions[NodeGroupsFilePath] ||
+        expected[SubscribesFilePath] !== resources.versions[SubscribesFilePath]
+      )
+        throw new Error('stale')
+      const next = normalizeNodeGroup({
+        ...nodeGroups.value[i]!,
+        pinned_members: group.pinned_members,
+        excluded_members: group.excluded_members,
+      })
+      validateNodeGroup(next, nodeGroups.value, useSubscribesStore().subscribes, next.id)
+      const list = [...nodeGroups.value]
+      list[i] = next
+      await resources.write(NodeGroupsFilePath, stringifyNoFolding(list), expected)
+      nodeGroups.value = list
       eventBus.emit('nodeGroupChange', { id: next.id })
     })
 
@@ -192,7 +247,7 @@ export const useNodeGroupsStore = defineStore('nodeGroups', () => {
       const content = stringifyNoFolding(groups)
       if (removedReferences)
         await profilesStore.writeProfiles(profiles, [{ path: NodeGroupsFilePath, content }])
-      else await WriteFile(NodeGroupsFilePath, content)
+      else await resources.write(NodeGroupsFilePath, content)
       nodeGroups.value = groups
       profilesStore.profiles = profiles
       new Set(dependencies.map((dependency) => dependency.profileId)).forEach((profileId) =>
@@ -218,7 +273,7 @@ export const useNodeGroupsStore = defineStore('nodeGroups', () => {
       const next = deepClone(group)
       next.mode = 'manual'
       next.members.push(member)
-      await WriteFile(
+      await resources.write(
         NodeGroupsFilePath,
         stringifyNoFolding(nodeGroups.value.map((value) => (value.id === groupId ? next : value))),
       )
@@ -236,6 +291,8 @@ export const useNodeGroupsStore = defineStore('nodeGroups', () => {
     getPreProxyDependents,
     resolveGroup,
     addNodeGroup,
+    addNodeGroups,
+    excludeInspectedNode,
     editNodeGroup,
     deleteNodeGroup,
     addMember,

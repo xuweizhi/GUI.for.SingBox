@@ -19,7 +19,7 @@ const route = useRoute()
 const router = useRouter()
 const authStore = useWebuiAuthStore()
 
-const input = ref(authStore.token)
+const input = ref('')
 watch(input, () => {
   if (authStore.lastError) authStore.lastError = ''
 })
@@ -89,6 +89,7 @@ const submit = async () => {
     if (!ok) {
       return
     }
+    input.value = ''
     const redirect = resolveRedirectTarget(route.query.redirect as string | undefined)
     await router.replace(redirect)
   } catch (error) {
@@ -101,9 +102,7 @@ const submit = async () => {
   <main class="login-view">
     <Card class="login-card">
       <div class="flex justify-end gap-6">
-        <Button size="small" type="text" @click="switchLanguage">{{
-          currentLanguageLabel
-        }}</Button>
+        <Button size="small" type="text" @click="switchLanguage">{{ currentLanguageLabel }}</Button>
         <Button
           size="small"
           type="text"

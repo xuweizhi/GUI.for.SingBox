@@ -2,9 +2,9 @@
 import { ref, inject, h } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { FileExists, ReadFile } from '@/bridge'
 import { useFormDraft } from '@/hooks/useFormDraft'
 import { useSubscribesStore } from '@/stores'
+import { nodeEditorReader, type EditorSnapshot } from '@/stores/resourceVersions'
 import { deepClone, message, omitArray, reconcileSubscriptionProxyIds, sampleID } from '@/utils'
 import { extractSubscriptionConfig, subscriptionConfigForEditing } from '@/utils/subscriptionConfig'
 import { parseTailscaleDocument } from '@/utils/tailscale'
@@ -34,11 +34,8 @@ const handleCancel = inject('cancel') as any
 const handleSubmit = inject('submit') as any
 const { resetBaseline } = useFormDraft(() => proxiesText.value)
 
-const readContent = () =>
-  ReadFile(sub.value.path).catch(async (error) => {
-    if (sub.value.proxies.length || (await FileExists(sub.value.path))) throw error
-    return '[]'
-  })
+const readContent = nodeEditorReader(sub.value)
+let snapshot: EditorSnapshot
 
 const wizard = ref<Recordable>()
 function openWizard() {
@@ -71,6 +68,7 @@ const handleSave = async () => {
       ...(!Array.isArray(parsed) ? { importedDns } : {}),
     }
     await subscribeStore.editSubscribe(id, next, {
+      snapshot,
       content: JSON.stringify(omitArray(proxiesWithId, ['__id_in_gui']), null, 2),
       assignments: [],
     })
@@ -88,7 +86,8 @@ const initProxiesText = async () => {
   loadError.value = ''
   ready.value = false
   try {
-    const content = await readContent()
+    snapshot = await readContent()
+    const content = snapshot.raw ?? '[]'
     const { outbounds: proxies, importedDns } = extractSubscriptionConfig(JSON.parse(content))
     previousEntries.value = proxies
     if (importedDns) sub.value.importedDns = importedDns

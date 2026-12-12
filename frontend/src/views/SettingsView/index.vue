@@ -9,6 +9,7 @@ import BackupSettings from './components/BackupSettings.vue'
 import CoreSettings from './components/CoreSettings.vue'
 import GeneralSettings from './components/GeneralSettings.vue'
 import PluginSettings from './components/PluginSettings.vue'
+import ServiceSettings from './components/ServiceSettings.vue'
 
 const settings = [
   {
@@ -26,6 +27,7 @@ const settings = [
     tab: 'router.plugins',
     component: PluginSettings,
   },
+  { key: 'sessions', tab: 'service.manage', component: ServiceSettings },
   { key: 'backup', tab: 'workspace.backup', component: BackupSettings },
 ] as const
 

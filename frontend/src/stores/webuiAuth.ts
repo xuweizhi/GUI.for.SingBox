@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, onScopeDispose, watch } from 'vue'
 
 import router from '@/router'
 import {
@@ -34,26 +34,25 @@ export const useWebuiAuthStore = defineStore('webui-auth', () => {
   const hydrate = () => {
     if (hydrated.value) return
 
-    token.value = localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY) || ''
-    hydrated.value = true
-  }
-
-  const setToken = (value: string) => {
-    token.value = value.trim()
-    if (token.value) {
-      localStorage.setItem(WEBUI_TOKEN_STORAGE_KEY, token.value)
-      return
+    try {
+      if (localStorage.getItem(WEBUI_TOKEN_STORAGE_KEY)) lastError.value = 'service.migrate'
+      localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY)
+    } catch {
+      /* Cookie login works without local storage. */
     }
-
-    localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY)
+    hydrated.value = true
   }
 
   const clearToken = () => {
     token.value = ''
-    localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY)
+    try {
+      localStorage.removeItem(WEBUI_TOKEN_STORAGE_KEY)
+    } catch {
+      /* unavailable */
+    }
   }
 
-  const verifyToken = (candidate = token.value) => {
+  const verifyToken = (candidate = '') => {
     invalidateVerification()
     const revision = verificationRevision
     const controller = new AbortController()
@@ -81,9 +80,13 @@ export const useWebuiAuthStore = defineStore('webui-auth', () => {
             if (nextToken) lastError.value = 'auth.invalidToken'
             return false
           }
+          if (response.status === 429 || response.status === 409) {
+            lastError.value = response.status === 429 ? 'service.cooldown' : 'service.limit'
+            return false
+          }
           throw new Error(`Unexpected auth status: ${response.status}`)
         }
-        setToken(nextToken)
+        clearToken()
         sessionRevision.value++
         handlingUnauthorized = false
         status.value = 'authenticated'
@@ -132,6 +135,19 @@ export const useWebuiAuthStore = defineStore('webui-auth', () => {
       await router.replace(buildLoginRedirect(currentPath))
   }
 
+  if (typeof window !== 'undefined' && window.BroadcastChannel) {
+    const channel = new window.BroadcastChannel('gfs-session')
+    channel.onmessage = () => {
+      if (status.value === 'authenticated') void handleUnauthorized()
+    }
+    onScopeDispose(() => channel.close())
+    watch(
+      () => status.value,
+      (current, previous) => {
+        if (previous === 'authenticated' && current === 'idle') channel.postMessage('signed-out')
+      },
+    )
+  }
   const logout = async () => {
     loggingOut = true
     sessionRevision.value++
@@ -159,7 +175,7 @@ export const useWebuiAuthStore = defineStore('webui-auth', () => {
     bootstrapped,
     lastError,
     hydrate,
-    setToken,
+
     clearToken,
     verifyToken,
     ensureAuthenticated,

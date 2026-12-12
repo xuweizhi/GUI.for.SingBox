@@ -22,9 +22,11 @@ import {
 import { withConfigMutation, parseResourceList } from '@/utils/configPersistence'
 
 import { useAppSettingsStore } from './appSettings'
+import { useResourceVersions } from './resourceVersions'
 
 export const useProfilesStore = defineStore('profiles', () => {
   const appSettingsStore = useAppSettingsStore()
+  const resources = useResourceVersions()
 
   const profiles = ref<App.Profile[]>([])
   const currentProfile = computed(() => getProfileById(appSettingsStore.app.kernel.profile))
@@ -42,12 +44,12 @@ export const useProfilesStore = defineStore('profiles', () => {
   const writeProfiles = async (
     next: App.Profile[],
     related?: { path: string; content: string }[],
+    dependencies?: Record<string, string>,
   ) => {
     const content = stringifyNoFolding(next)
-    const result = await WriteFile(ProfilesFilePath, content, {
-      ExpectedSHA256: revision,
-      Related: related,
-    })
+    const result = related
+      ? await resources.commit({ path: ProfilesFilePath, content }, revision, related, dependencies)
+      : await WriteFile(ProfilesFilePath, content, { ExpectedSHA256: revision })
     revision = sha256(content).toString()
     return result
   }

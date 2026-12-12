@@ -90,6 +90,7 @@ const ensureEventStream = () => {
 
   clearEventStreamReconnect()
   eventSource = new EventSource(`${API_BASE}/events`)
+  eventSource.onopen = () => dispatchEvent('streamConnected')
   eventSource.onmessage = (event) => {
     const payload = JSON.parse(event.data) as ServerEvent
     dispatchEvent(payload.name, payload.data || [])

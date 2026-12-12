@@ -28,14 +28,17 @@ import {
 } from '@/utils'
 import { removeUnusedResourceCache } from '@/utils/configPersistence'
 import { profileUsesSubscription } from '@/utils/nodeGroup'
+import { skipReason } from '@/utils/subscriptionBatch'
 
 import ResourceActions from '@/components/_common/ResourceActions.vue'
 import ResourcePageShell from '@/components/_common/ResourcePageShell.vue'
 
+import NodeInspectionPanel from './components/NodeInspectionPanel.vue'
 import ProxiesEditor from './components/ProxiesEditor.vue'
 import ProxiesView from './components/ProxiesView.vue'
 import SubscribeForm from './components/SubscribeForm.vue'
 import SubscribeScript from './components/SubscribeScript.vue'
+import SubscriptionBatchPanel from './components/SubscriptionBatchPanel.vue'
 
 const menuList: App.Menu[] = [
   {
@@ -131,6 +134,12 @@ const appSettingsStore = useAppSettingsStore()
 const pluginsStore = usePluginsStore()
 const usedBy = (id: string) =>
   profilesStore.profiles.filter((p) => profileUsesSubscription(p, id, groupsStore.nodeGroups))
+const selecting = ref(false)
+const selected = ref<string[]>([])
+function toggleSelect() {
+  selecting.value = !selecting.value
+  selected.value = []
+}
 const keywords = ref('')
 
 const matches = computed(() => {
@@ -252,6 +261,15 @@ const handleSyncOutboundRefs = async () => {
     console.error('syncSubscribeOutboundRefs: ', error)
     message.error(error)
   }
+}
+
+function inspect(ids?: string[]) {
+  const scope =
+    ids ?? (selecting.value ? selected.value : filteredSubscribes.value.map((s) => s.id))
+  if (scope.length)
+    modal({ title: 'inspection.title', width: '90', height: '85', submit: false })
+      .setContent(NodeInspectionPanel, { ids: [...scope] })
+      .open()
 }
 
 const handleEditProxies = (id: string, editor = false, startWizard = false) => {
@@ -385,6 +403,15 @@ const onSortUpdate = debounce(
       <div class="subscriptions-actions">
         <CustomAction :actions="appStore.customActions.subscriptions_header" />
         <Button
+          type="link"
+          :disabled="selecting ? !selected.length : !filteredSubscribes.length"
+          @click="inspect()"
+          >{{ t('inspection.title') }}</Button
+        >
+        <Button type="link" @click="toggleSelect">{{
+          t(selecting ? 'batch.exit' : 'batch.select')
+        }}</Button>
+        <Button
           :disabled="noUpdateNeeded || anyUpdating"
           :type="noUpdateNeeded ? 'text' : 'link'"
           :loading="updatingAll"
@@ -398,11 +425,18 @@ const onSortUpdate = debounce(
       </Button>
     </ResourcePageShell>
   </template>
+  <SubscriptionBatchPanel
+    v-model="selected"
+    :visible="filteredSubscribes"
+    :selecting="selecting"
+    :application-status="applicationStatus"
+    @edit="handleShowSubForm"
+  />
   <VueDraggable
     v-if="filteredSubscribes.length"
     v-model="subscribeStore.subscribes"
     v-bind="DraggableOptions"
-    :disabled="Boolean(keywords.trim() || filter || sort !== 'manual')"
+    :disabled="Boolean(selecting || keywords.trim() || filter || sort !== 'manual')"
     :class="'grid-list-' + appSettingsStore.app.subscribesView"
     @update="onSortUpdate"
   >
@@ -415,6 +449,16 @@ const onSortUpdate = debounce(
       class="grid-list-item"
     >
       <template #title-prefix>
+        <input
+          v-if="selecting"
+          v-model="selected"
+          class="batch-select"
+          type="checkbox"
+          :value="s.id"
+          :aria-label="s.name"
+          :disabled="!!skipReason(s) && !selected.includes(s.id)"
+          @click.stop
+        />
         <Tag v-if="s.updating" color="cyan" size="small">
           {{ t('subscribe.updating') }}
         </Tag>
@@ -586,6 +630,9 @@ const onSortUpdate = debounce(
         >
           {{ t('common.update') }}
         </Button>
+        <Button type="text" size="small" @click="inspect([s.id])">{{
+          t('inspection.title')
+        }}</Button>
         <Button type="text" size="small" @click="handleEditProxies(s.id)">
           {{ t('subscribes.editProxies') }}
         </Button>
@@ -605,6 +652,13 @@ const onSortUpdate = debounce(
 </template>
 
 <style lang="less" scoped>
+.batch-select {
+  appearance: auto;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--primary-color);
+  cursor: pointer;
+}
 .usage-alert {
   background: var(--warning-soft);
   border: 1px solid color-mix(in srgb, var(--warning-color) 40%, transparent);

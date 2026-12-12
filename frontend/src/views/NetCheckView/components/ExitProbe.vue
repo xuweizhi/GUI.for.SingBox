@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 
 import { invokeBridge } from '@/bridge/browser/shared/webui'
 type Report = {
+  runtimeRevision?: string
   ip?: string
   chain?: string[]
   country?: string
@@ -13,12 +14,14 @@ type Report = {
   checkedAt: number
   error?: string
 }
+const emit = defineEmits<{ result: [value?: Report] }>()
 const props = defineProps<{ names: string[]; selected?: string; group: string }>()
 const { t } = useI18n()
 const family = ref(4)
 const proxy = ref('')
 const busy = ref(false)
 const result = ref<Report>()
+watch(result, (value) => emit('result', value))
 let revision = 0
 watch(
   [() => props.group, () => props.names],

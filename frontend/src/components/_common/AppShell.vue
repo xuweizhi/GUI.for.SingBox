@@ -18,6 +18,7 @@ import { confirm } from '@/utils'
 import AppearancePopover from './AppearancePopover.vue'
 import CoreControls from './CoreControls.vue'
 import NavigationBar from './NavigationBar.vue'
+import OperationsDrawer from './OperationsDrawer.vue'
 
 const SIDEBAR_STORAGE_KEY = 'gfs.webui.sidebar.collapsed'
 
@@ -58,9 +59,7 @@ watch(
 
 const isTopnav = computed(() => appSettings.app.navLayout === NavLayout.Topnav)
 const activeProfileName = computed(() => profilesStore.currentProfile?.name || '')
-const homeTab = computed(() =>
-  route.path === '/' ? String(route.query.tab || '') : '',
-)
+const homeTab = computed(() => (route.path === '/' ? String(route.query.tab || '') : ''))
 const pageTitle = computed(() => {
   const tabTitles: Record<string, string> = {
     groups: 'home.overview.tabGroups',
@@ -269,6 +268,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                 ><CoreControls v-if="show" @close="close"
               /></template>
             </Dropdown>
+            <OperationsDrawer />
             <AppearancePopover />
 
             <button

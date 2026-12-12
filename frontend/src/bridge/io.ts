@@ -4,7 +4,8 @@ interface IOOptions {
   Mode?: 'Binary' | 'Text'
   Range?: string
   ExpectedSHA256?: string
-  Related?: { path: string; content: string }[]
+  ExpectedRevisions?: Record<string, string>
+  Related?: { path: string; content: string; stage?: string; digest?: string }[]
 }
 
 export const WriteFile = async (path: string, content: string, options: IOOptions = {}) => {

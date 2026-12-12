@@ -17,7 +17,7 @@ vi.mock('@/stores/appSettings', () => ({
   useAppSettingsStore: () => ({ app: { kernel: { profile: '' } } }),
 }))
 
-import { NodeGroupsFilePath, ProfilesFilePath } from '@/constant/app'
+import { NodeGroupsFilePath, ProfilesFilePath, SubscribesFilePath } from '@/constant/app'
 import { DefaultNodeGroup } from '@/constant/nodeGroup'
 import { useNodeGroupsStore, NodeGroupInUseError } from '@/stores/nodeGroups'
 import { useProfilesStore } from '@/stores/profiles'
@@ -49,6 +49,44 @@ describe('node-groups store', () => {
     readFile.mockReset()
     writeFile.mockReset()
     writeFile.mockResolvedValue(undefined)
+  })
+
+  it('commits all region drafts once and rejects stale, duplicate or partial writes', async () => {
+    const groups = useNodeGroupsStore()
+    useSubscribesStore().subscribes = [
+      {
+        id: 'a',
+        proxies: [
+          { id: '1', tag: 'HK', type: 'trojan' },
+          { id: '2', tag: 'JP', type: 'trojan' },
+        ],
+      } as App.Subscription,
+    ]
+    const expected = { groups: 'missing', subscriptions: 'missing' }
+    const hk = createGroup({ mode: 'filter', include: 'HK' })
+    const jp = createGroup({ id: 'jp', name: 'Japan', mode: 'filter', include: 'JP' })
+    await expect(groups.addNodeGroups([hk, { ...jp, include: 'none' }], expected)).rejects.toThrow(
+      'empty',
+    )
+    await expect(groups.addNodeGroups([hk, { ...jp, include: 'HK' }], expected)).rejects.toThrow(
+      'duplicate',
+    )
+    await expect(groups.addNodeGroups([hk, { ...jp, name: hk.name }], expected)).rejects.toThrow(
+      'duplicate',
+    )
+    expect(writeFile).not.toHaveBeenCalled()
+    writeFile.mockRejectedValueOnce(new Error('conflict'))
+    await expect(groups.addNodeGroups([hk, jp], expected)).rejects.toThrow('conflict')
+    expect(groups.nodeGroups).toEqual([])
+    writeFile.mockClear()
+    await groups.addNodeGroups([hk, jp], expected)
+    expect(writeFile).toHaveBeenCalledWith(NodeGroupsFilePath, expect.any(String), {
+      ExpectedSHA256: 'missing',
+      ExpectedRevisions: { [SubscribesFilePath]: 'missing' },
+    })
+    await expect(groups.addNodeGroups([hk, jp], expected)).rejects.toThrow('stale')
+    expect(writeFile).toHaveBeenCalledTimes(1)
+    expect(groups.nodeGroups.map((g) => g.id)).toEqual([hk.id, jp.id])
   })
 
   it('treats a missing data file as an empty node-group list', async () => {
