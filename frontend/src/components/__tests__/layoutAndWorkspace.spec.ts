@@ -134,6 +134,7 @@ vi.mock('@/stores', () => {
   return {
     useKernelApiStore: () => mocks.kernelStore,
     useProfilesStore: () => mocks.profilesStore,
+    useSubscribesStore: () => ({ subscribes: [] }),
     useAppSettingsStore: () => mocks.appSettingsStore,
     useAppStore: () => mocks.appStore,
     useRulesetsStore: () => mocks.rulesetsStore,

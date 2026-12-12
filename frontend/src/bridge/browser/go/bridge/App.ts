@@ -1,3 +1,10 @@
+import type {
+  StatisticsOptions,
+  StatisticsStatus,
+  StatisticsReport,
+  StatisticsQuery,
+} from '@/types/statistics'
+
 import { invokeBridge } from '../../shared/webui'
 
 type FlagResult = {
@@ -37,6 +44,32 @@ export const ExecBackground = (
 ) => flagResult('ExecBackground', [arg1, arg2, arg3, arg4, arg5])
 export const FileExists = (arg1: string) => flagResult('FileExists', [arg1])
 export const FileSHA256 = (arg1: string) => flagResult('FileSHA256', [arg1])
+export const GetStatisticsStatus = () => invokeBridge<StatisticsStatus>('GetStatisticsStatus')
+export const QueryStatistics = (range: StatisticsQuery) =>
+  invokeBridge<StatisticsReport>('QueryStatistics', [range])
+export const SetStatisticsOptions = (options: StatisticsOptions, version: string) =>
+  invokeBridge<StatisticsStatus>('SetStatisticsOptions', [options, version])
+export const ClearStatistics = (confirmed: boolean, version: string) =>
+  invokeBridge<StatisticsStatus>('ClearStatistics', [confirmed, version])
+
+export type CoreApplySnapshotData = {
+  pid: number
+  started: number
+  active: string
+  sources: string
+  runtime: string
+}
+export const CoreApplySnapshot = () => invokeBridge<CoreApplySnapshotData>('CoreApplySnapshot')
+export const ApplyCoreCandidate = (
+  expected: CoreApplySnapshotData,
+  operation: string,
+  profile: string,
+  catalog: unknown,
+) =>
+  invokeBridge<{ pid: number; state: 'applied' | 'restored' }>('ApplyCoreCandidate', [
+    { expected, operation, profile, catalog },
+  ])
+
 export const CoreStartTime = () => invokeBridge<number>('CoreStartTime', [])
 
 export const FindOwnedCore = (branch: string, args: string[]) =>
@@ -69,7 +102,15 @@ export const ClaimLocalTask = (id: string, spec: string, occurrence: number) =>
 export const RecordScheduledTaskLog = (arg1: string) => flagResult('RecordScheduledTaskLog', [arg1])
 type SubscriptionUsageReport = Pick<
   App.Subscription,
-  'upload' | 'download' | 'total' | 'expire' | 'usageFields' | 'usageUpdatedAt'
+  | 'upload'
+  | 'download'
+  | 'total'
+  | 'expire'
+  | 'usageFields'
+  | 'usageUpdatedAt'
+  | 'usageSnapshotFields'
+  | 'announcement'
+  | 'announcementAt'
 > & { reported: boolean }
 
 export const RefreshSubscriptionUsage = (id: string, proxy: string, userAgent: string) =>

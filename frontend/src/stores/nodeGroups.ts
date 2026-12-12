@@ -37,6 +37,8 @@ const normalizeNodeGroup = (raw: Partial<App.NodeGroup>): App.NodeGroup => ({
   ...raw,
   match_field: raw.match_field ?? 'all',
   members: Array.isArray(raw.members) ? raw.members : [],
+  pinned_members: Array.isArray(raw.pinned_members) ? raw.pinned_members : [],
+  excluded_members: Array.isArray(raw.excluded_members) ? raw.excluded_members : [],
   subscription_ids: Array.isArray(raw.subscription_ids) ? raw.subscription_ids : [],
   pre_proxy_group_id: raw.pre_proxy_group_id || '',
   pre_proxy_behavior: raw.pre_proxy_behavior === 'auto' ? 'auto' : 'manual',
@@ -63,7 +65,12 @@ export const validateNodeGroup = (
   if (group.pre_proxy_behavior && !['manual', 'auto'].includes(group.pre_proxy_behavior)) {
     throw new Error('invalid node group pre_proxy_behavior')
   }
-  if (group.max_nodes < 0) throw new Error('node group max_nodes must not be negative')
+  for (const member of [...(group.pinned_members ?? []), ...(group.excluded_members ?? [])]) {
+    if (!member?.subscription_id?.trim() || !member.node_id?.trim())
+      throw new Error('invalid node group exception')
+  }
+  if (!Number.isInteger(group.max_nodes) || group.max_nodes < 0)
+    throw new Error('node group max_nodes must not be negative')
   for (const field of ['include', 'exclude'] as const) {
     if (group.mode !== 'filter' || !group[field]) continue
     try {
@@ -76,6 +83,12 @@ export const validateNodeGroup = (
     const ids = new Set(subscriptions.map((subscription) => subscription.id))
     const missing = group.subscription_ids.find((id) => !ids.has(id))
     if (missing) throw new Error(`node group subscription not found: ${missing}`)
+  }
+  if (
+    group.mode === 'filter' &&
+    resolveNodeGroup(group, subscriptions).exceptions?.some((item) => item.status === 'overflow')
+  ) {
+    throw new Error('Pinned members exceed max_nodes')
   }
   if (group.pre_proxy_group_id) {
     if (group.pre_proxy_group_id === group.id) {
@@ -117,8 +130,7 @@ export const useNodeGroupsStore = defineStore('nodeGroups', () => {
   const getDependencies = (id: string) =>
     getNodeGroupDependencies(id, useProfilesStore().profiles, nodeGroups.value)
 
-  const getPreProxyDependents = (id: string) =>
-    getNodeGroupPreProxyDependents(id, nodeGroups.value)
+  const getPreProxyDependents = (id: string) => getNodeGroupPreProxyDependents(id, nodeGroups.value)
 
   const resolveGroup = (group: App.NodeGroup | string) => {
     const value = typeof group === 'string' ? getNodeGroupById(group) : group

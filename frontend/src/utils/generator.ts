@@ -35,10 +35,12 @@ import {
   isValidIPv6,
   resolveNodeGroup,
 } from '@/utils'
+import { stateDirectory } from '@/utils/tailscale'
 
 import { makeNodeCatalog, profileNodeKey, subscriptionNodeKey } from './nodePreferences'
 import { findOutboundGraphIssues, getOutboundRole, getPrimaryProxyOutbound } from './outboundPolicy'
 import { compileQuickDnsRules, compileQuickRouteRules } from './quickRules'
+import { compileServiceDns } from './serviceDns'
 import {
   extractSubscriptionConfig,
   prefixSubscriptionReferences,
@@ -152,10 +154,12 @@ const generateOutbounds = async (
   native: App.Profile['native'] = {},
   nativeRouteRoots: string[] = [],
   nodeIdentities?: { profileId: string; keys: Map<string, string> },
+  resources?: GenerationResources,
 ) => {
   const result: Recordable[] = []
-  const subscribesStore = useSubscribesStore()
-  const nodeGroupsStore = useNodeGroupsStore()
+  const subscribesStore = resources?.subscriptions ?? useSubscribesStore()
+  const nodeGroupsStore = resources?.groups ?? useNodeGroupsStore()
+  const readCache = resources?.readCache ?? ReadFile
   const graphIssue = findOutboundGraphIssues(outbounds, nodeGroupsStore.nodeGroups)[0]
   if (graphIssue) {
     const labels = graphIssue.chain.map((id) => outbounds.find((o) => o.id === id)?.tag || id)
@@ -213,7 +217,7 @@ const generateOutbounds = async (
     if (!subscriptionCache.has(subscriptionId)) {
       const subscription = subscribesStore.getSubscribeById(subscriptionId)
       if (!subscription) throw new Error(`Subscription not found: ${subscriptionId}`)
-      const extracted = extractSubscriptionConfig(JSON.parse(await ReadFile(subscription.path)))
+      const extracted = extractSubscriptionConfig(JSON.parse(await readCache(subscription.path)))
       const parsed = extracted.outbounds
       // Older same-file subscriptions have prefixed metadata but an untouched source.
       if (
@@ -696,6 +700,7 @@ const generateOutbounds = async (
   })
   const instances = new Map<string, Recordable[]>()
   const endpoints: Recordable[] = []
+  const tailStates = new Map<string, string>()
   const generated = [...all.values()].filter((entry) => reachable.has(entry.tag))
   for (const entry of generated) {
     if (!endpointTags.has(entry.tag)) continue
@@ -707,6 +712,15 @@ const generateOutbounds = async (
       throw new Error(
         `Endpoint "${origin}" needs multiple chain instances but shares state, an interface or a listening port. Use separate endpoint definitions for each chain.`,
       )
+    }
+    if (entry.type === 'tailscale') {
+      const directory = stateDirectory(entry.state_directory)
+      const owner = tailStates.get(directory)
+      if (owner)
+        throw new Error(
+          `Tailscale endpoints "${owner}" and "${entry.tag}" share a state directory. Choose separate state directories.`,
+        )
+      tailStates.set(directory, entry.tag)
     }
     endpoints.push(entry)
   }
@@ -720,6 +734,7 @@ const generateRoute = (
   dns: App.Dns,
   native?: App.Profile['native'],
   primaryProxyOutbound?: string,
+  resources?: GenerationResources,
 ) => {
   const getOutbound = (id: string) => findOutbound(id, outbounds, native)?.tag
   const getDnsServer = (id: string) => dnsServerTag(id, dns, native)
@@ -733,7 +748,7 @@ const generateRoute = (
       : nativeResolverTag
   const isInboundEnabled = (id: string) => inbounds.find((v) => v.id === id)?.enable
 
-  const rulesetsStore = useRulesetsStore()
+  const rulesetsStore = resources?.rulesets ?? useRulesetsStore()
 
   const directTag =
     outbounds.find((o) => getOutboundRole(o) === 'direct')?.tag ||
@@ -964,6 +979,7 @@ const generateDns = (
   outbounds: App.Outbound[],
   native?: App.Profile['native'],
   quickRules?: App.QuickRuleLists,
+  serviceRules: App.Rule[] = [],
 ) => {
   const getDnsServer = (id: string) => dnsServerTag(id, dns, native)
   const extra: Recordable = {}
@@ -992,6 +1008,7 @@ const generateDns = (
     remote: remoteDnsTag,
     fakeip: dns.preset === 'fakeip' ? fakeIpTag : undefined,
   })
+  quickDnsRules.push(...compileServiceDns(serviceRules, rule_set, dns.servers, outbounds).rules)
   let quickDnsInserted = false
 
   const compiledDnsRules = dns.rules.flatMap((rule) => {
@@ -1077,7 +1094,21 @@ export const generateDnsServerURL = (dnsServer: App.DnsServerConfig) => {
 
 const _adaptToStableBranch = (_: Recordable) => {}
 
+export interface GenerationResources {
+  branch: string
+  subscriptions: {
+    subscribes: App.Subscription[]
+    getSubscribeById: (id: string) => App.Subscription | undefined
+  }
+  groups: {
+    nodeGroups: App.NodeGroup[]
+    getNodeGroupById: (id: string) => App.NodeGroup | undefined
+  }
+  rulesets: { getRulesetById: (id: string) => App.RuleSet | undefined }
+  readCache: (path: string) => Promise<string>
+}
 type GenerateConfigOptions = {
+  resources?: GenerationResources
   nodeKeys?: Map<string, string>
   enableStableConfigCompat?: boolean
   enablePluginProcessing?: boolean
@@ -1092,8 +1123,8 @@ export const generateConfig = async (
   if (typeof options === 'boolean') {
     options = { enableStableConfigCompat: options }
   }
-  const appSettings = useAppSettingsStore()
-  const isMainBranch = appSettings.app.kernel.branch === Branch.Main
+  const isMainBranch =
+    (options.resources?.branch ?? useAppSettingsStore().app.kernel.branch) === Branch.Main
 
   const {
     enableStableConfigCompat = isMainBranch,
@@ -1110,6 +1141,7 @@ export const generateConfig = async (
     profile.outbounds,
     profile.native,
     profile.route.quick_rules,
+    profile.route.rules,
   )
   const nativeRouteRoots = [
     profile.route.final,
@@ -1138,8 +1170,13 @@ export const generateConfig = async (
       else node[field] = typeof reference === 'string' ? renamed : { ...reference, server: renamed }
     }
   }
-  const generated = await generateOutbounds(profile.outbounds, dns, native, nativeRouteRoots,
+  const generated = await generateOutbounds(
+    profile.outbounds,
+    dns,
+    native,
+    nativeRouteRoots,
     options.nodeKeys ? { profileId: profile.id, keys: options.nodeKeys } : undefined,
+    options.resources,
   )
   // step 1
   let config: Recordable = {
@@ -1155,6 +1192,7 @@ export const generateConfig = async (
       profile.dns,
       profile.native,
       profile.primary_proxy_outbound,
+      options.resources,
     ),
     dns,
   }
@@ -1165,7 +1203,7 @@ export const generateConfig = async (
   }
 
   // step 2
-  if (enablePluginProcessing) {
+  if (enablePluginProcessing && !options.resources) {
     const pluginsStore = usePluginsStore()
     config = await pluginsStore.onGenerateTrigger(config, originalProfile)
   }
@@ -1181,7 +1219,7 @@ export const generateConfig = async (
   }
 
   // step 4
-  if (enableScriptProcessing) {
+  if (enableScriptProcessing && !options.resources) {
     const fn = new window.AsyncFunction(
       'config',
       `${originalProfile.script.code}; return await onGenerate(config)`,
@@ -1200,21 +1238,20 @@ export const generateConfig = async (
   return config
 }
 
-export const generateConfigFile = async (
+export const generateConfigDocument = async (
   profile: App.Profile,
-  beforeWrite: (config: any) => Promise<any>,
-  outputPath = CoreConfigFilePath,
+  beforeWrite: (config: Recordable) => Promise<Recordable>,
+  resources?: GenerationResources,
 ) => {
   const header = `DO NOT EDIT - Generated by ${APP_TITLE}`
 
   const keys = new Map<string, string>()
-  const _config = await generateConfig(profile, { nodeKeys: keys })
+  const _config = await generateConfig(profile, { nodeKeys: keys, resources })
   const config = await beforeWrite(_config)
 
   config.experimental.cache_file.path = 'cache.db'
 
   const text = JSON.stringify({ $schema: header, ...config }, null, 2)
-  await WriteFile(outputPath, text)
   const activeKeys = new Map<string, string>()
   for (const entries of [config.outbounds, config.endpoints]) {
     if (!Array.isArray(entries)) continue
@@ -1223,5 +1260,15 @@ export const generateConfigFile = async (
       if (key) activeKeys.set(node.tag, key)
     }
   }
-  return makeNodeCatalog(text, profile.id, activeKeys)
+  return { text, catalog: makeNodeCatalog(text, profile.id, activeKeys) }
+}
+
+export const generateConfigFile = async (
+  profile: App.Profile,
+  beforeWrite: (config: any) => Promise<any>,
+  outputPath = CoreConfigFilePath,
+) => {
+  const { text, catalog } = await generateConfigDocument(profile, beforeWrite)
+  await WriteFile(outputPath, text)
+  return catalog
 }

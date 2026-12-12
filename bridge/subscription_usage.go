@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,16 +11,56 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type usageReport struct {
-	Reported       bool     `json:"reported"`
-	Upload         int64    `json:"upload"`
-	Download       int64    `json:"download"`
-	Total          int64    `json:"total"`
-	Expire         int64    `json:"expire"`
-	UsageUpdatedAt int64    `json:"usageUpdatedAt"`
-	UsageFields    []string `json:"usageFields,omitempty"`
+	Announcement        string   `json:"announcement"`
+	AnnouncementAt      int64    `json:"announcementAt"`
+	UsageSnapshotFields []string `json:"usageSnapshotFields,omitempty"`
+	Reported            bool     `json:"reported"`
+	Upload              int64    `json:"upload"`
+	Download            int64    `json:"download"`
+	Total               int64    `json:"total"`
+	Expire              int64    `json:"expire"`
+	UsageUpdatedAt      int64    `json:"usageUpdatedAt"`
+	UsageFields         []string `json:"usageFields,omitempty"`
+}
+
+// Provider notices are text only. A missing or malformed header preserves the
+// previous notice. An explicitly empty header withdraws it.
+func (s *subscriptionConfig) readAnnouncement(headers http.Header, now int64) bool {
+	for _, key := range []string{"Announce", "Profile-Announcement", "Subscription-Announcement"} {
+		values := headers.Values(key)
+		if len(values) == 0 {
+			continue
+		}
+		raw := strings.TrimSpace(values[0])
+		if len(raw) > 8192 {
+			return false
+		}
+		if len(raw) >= 7 && strings.EqualFold(raw[:7], "base64:") {
+			b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw[7:]))
+			if err != nil || !utf8.Valid(b) {
+				return false
+			}
+			raw = string(b)
+		}
+		if !utf8.ValidString(raw) {
+			return false
+		}
+		raw = strings.Map(func(r rune) rune {
+			if r < 32 && r != '\n' && r != '\t' || r >= 127 && r <= 159 || r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 {
+				return -1
+			}
+			return r
+		}, raw)
+		runes := []rune(strings.TrimSpace(raw))
+		s.Announcement = string(runes[:min(len(runes), 1024)])
+		s.AnnouncementAt = now
+		return true
+	}
+	return false
 }
 
 func parseSubscriptionUserInfo(target map[string]int64, header string) {
@@ -54,13 +95,18 @@ func (s *subscriptionConfig) applyUsage(values map[string]int64, timestamp int64
 	}
 	if len(values) > 0 {
 		s.UsageUpdatedAt = timestamp
+		s.UsageSnapshotFields = nil
 		for _, key := range []string{"upload", "download", "total", "expire"} {
-			if _, ok := values[key]; ok && !slices.Contains(s.UsageFields, key) {
+			if _, ok := values[key]; !ok {
+				continue
+			}
+			s.UsageSnapshotFields = append(s.UsageSnapshotFields, key)
+			if !slices.Contains(s.UsageFields, key) {
 				s.UsageFields = append(s.UsageFields, key)
 			}
 		}
 	}
-	return usageReport{Reported: len(values) > 0, Upload: s.Upload, Download: s.Download, Total: s.Total,
+	return usageReport{Announcement: s.Announcement, AnnouncementAt: s.AnnouncementAt, UsageSnapshotFields: s.UsageSnapshotFields, Reported: len(values) > 0, Upload: s.Upload, Download: s.Download, Total: s.Total,
 		Expire: s.Expire, UsageUpdatedAt: s.UsageUpdatedAt, UsageFields: s.UsageFields}
 }
 
@@ -140,7 +186,10 @@ func refreshSubscriptionUsage(id, proxy, userAgent string) (usageReport, error) 
 	if !reflect.DeepEqual(current, original) {
 		return usageReport{}, fmt.Errorf("subscription changed during usage refresh, retry")
 	}
-	report := current.applyUsage(values, time.Now().UnixMilli())
+	now := time.Now().UnixMilli()
+	notice := current.readAnnouncement(headers, now)
+	report := current.applyUsage(values, now)
+	report.Reported = report.Reported || notice
 	if report.Reported {
 		err = saveSubscriptions(subscriptions)
 	}

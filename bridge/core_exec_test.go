@@ -20,7 +20,9 @@ func TestCoreOwnershipHelper(t *testing.T) {
 		if err := os.Chdir(directory); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile("ready", nil, 0o600); err != nil {
+	}
+	if ready := os.Getenv("GUI_CORE_HELPER_READY"); ready != "" {
+		if err := os.WriteFile(ready, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -45,22 +47,30 @@ func TestCoreProcessOwnershipReusesRelativeDirectoryAfterChdir(t *testing.T) {
 	args := []string{"-test.run=^TestCoreOwnershipHelper$", "run", "-c", "config.json", "-D", relative}
 	cmd := exec.Command(binary, args...)
 	cmd.Env = append(os.Environ(), "GUI_CORE_OWNERSHIP_HELPER=1", "GUI_CORE_HELPER_DIRECTORY="+relative)
+	startCoreHelper(t, cmd, "ready", filepath.Join(directory, "ready"))
+	if !processMatchesCore(int32(cmd.Process.Pid), binary, args) {
+		t.Fatal("relative -D must still identify our core after it changes working directory")
+	}
+}
+
+// Synchronize with helper startup before inspecting /proc. Keep the same
+// readiness condition for both the positive and negative ownership checks.
+func startCoreHelper(t *testing.T, cmd *exec.Cmd, marker, path string) {
+	t.Helper()
+	cmd.Env = append(cmd.Env, "GUI_CORE_HELPER_READY="+marker)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(directory, "ready")); err == nil {
+		if _, err := os.Stat(path); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("helper did not change directory")
+			t.Fatal("helper did not signal readiness")
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-	if !processMatchesCore(int32(cmd.Process.Pid), binary, args) {
-		t.Fatal("relative -D must still identify our core after it changes working directory")
 	}
 }
 
@@ -161,10 +171,8 @@ func TestCoreProcessOwnershipRejectsForeignInstallAndConfiguration(t *testing.T)
 		t.Run(test.name, func(t *testing.T) {
 			cmd := exec.Command(test.binary, nativeCoreHelperArgs(test.config)...)
 			cmd.Env = append(os.Environ(), "GUI_CORE_OWNERSHIP_HELPER=1")
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+			marker := filepath.Join(t.TempDir(), "ready")
+			startCoreHelper(t, cmd, marker, marker)
 			pid := int32(cmd.Process.Pid)
 			if got := processMatchesCore(pid, ownedPath, nativeCoreHelperArgs(owned)); got != test.matches {
 				t.Fatalf("process ownership = %v, want %v", got, test.matches)

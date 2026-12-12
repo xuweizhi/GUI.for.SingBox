@@ -7,11 +7,12 @@ import { DnsServerTypeOptions } from '@/constant/kernel'
 import { DefaultDnsServer } from '@/constant/profile'
 import { DnsServer } from '@/enums/kernel'
 import { useBool } from '@/hooks'
-import { deepClone, generateDnsServerURL, message } from '@/utils'
+import { confirm, deepClone, generateDnsServerURL, message } from '@/utils'
 
 import Tag from '@/components/Tag/index.vue'
 
 interface Props {
+  routeRules?: App.Rule[]
   outboundOptions: { label: string; value: string }[]
   serversOptions: { label: string; value: string }[]
 }
@@ -85,8 +86,26 @@ const handleEdit = (index: number) => {
   showEditModal.value = true
 }
 
-const handleDeleteRule = (index: number) => {
-  model.value.splice(index, 1)
+const handleDeleteRule = async (index: number) => {
+  const server = model.value[index]
+  if (!server) return
+  const linked = props.routeRules?.filter((r) => r.service_dns_server_id === server.id) ?? []
+  if (linked.length) {
+    try {
+      await confirm(
+        t('common.delete'),
+        t('profileSimple.unlinkDns', [server.tag, linked.map((r) => r.payload).join(', ')]),
+        { type: 'text', danger: true },
+      )
+    } catch {
+      return
+    }
+    linked.forEach((rule) => {
+      delete rule.service_dns_server_id
+    })
+  }
+  const current = model.value.indexOf(server)
+  if (current !== -1) model.value.splice(current, 1)
 }
 
 const renderServer = (server: App.DnsServerConfig) => {

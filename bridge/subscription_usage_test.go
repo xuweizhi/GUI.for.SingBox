@@ -73,6 +73,35 @@ func TestRefreshSubscriptionUsage(t *testing.T) {
 	}
 }
 
+func TestAnnouncementRefresh(t *testing.T) {
+	old := Env.BasePath
+	Env.BasePath = t.TempDir()
+	t.Cleanup(func() { Env.BasePath = old })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Announce", "base64:5YWs5ZGK")
+	}))
+	defer server.Close()
+	if err := saveSubscriptions([]subscriptionConfig{{ID: "a", Type: "Http", URL: server.URL, Total: 100, UpdateTime: 19, UsageUpdatedAt: 21}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := refreshSubscriptionUsage("a", "direct", "test")
+	if err != nil || !r.Reported || r.Announcement != "公告" || r.AnnouncementAt == 0 || r.UsageUpdatedAt != 21 || r.Total != 100 {
+		t.Fatal(r, err)
+	}
+	subs, err := loadSubscriptions()
+	if err != nil || subs[0].Announcement != "公告" || subs[0].UpdateTime != 19 {
+		t.Fatal(err, subs)
+	}
+	if subs[0].readAnnouncement(http.Header{"Announce": {"base64://=="}}, 999) || subs[0].Announcement != "公告" {
+		t.Fatal("did not preserve notice on invalid UTF-8")
+	}
+	subs[0].applyUsage(map[string]int64{"total": 100, "upload": 56}, 25)
+	subs[0].applyUsage(map[string]int64{"download": 22}, 28)
+	if !slices.Equal(subs[0].UsageSnapshotFields, []string{"download"}) {
+		t.Fatal("mixed partial snapshots")
+	}
+}
+
 func TestUsageResponseCannotUndoConcurrentEdit(t *testing.T) {
 	old := Env.BasePath
 	Env.BasePath = t.TempDir()

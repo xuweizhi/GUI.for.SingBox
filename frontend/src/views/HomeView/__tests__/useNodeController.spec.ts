@@ -67,7 +67,10 @@ vi.mock('@/stores', () => {
     }),
     useSubscribesStore: () => ({ subscribes: mocks.subscriptions }),
     useAppSettingsStore: () => ({
-      app: { nodePreferences: reactive({ favorites: [] as string[], recent: ['JP 01', 'HK 01'] }), kernel: { testUrl: 'test-url', testTimeout: 5000, concurrencyLimit: 7 } },
+      app: {
+        nodePreferences: reactive({ favorites: [] as string[], recent: ['JP 01', 'HK 01'] }),
+        kernel: { testUrl: 'test-url', testTimeout: 5000, concurrencyLimit: 7 },
+      },
     }),
   }
 })
@@ -116,6 +119,66 @@ describe('useNodeController', () => {
     mocks.submit.mockImplementation(successSubmit)
   })
   afterEach(() => vi.useRealTimers())
+
+  it('review: an unrelated URLTest switch leaves the current group test running', async () => {
+    const first = Promise.withResolvers<ReturnType<typeof summary>>()
+    const cancel = vi.fn()
+    mocks.submit.mockReturnValueOnce({ done: first.promise, cancel })
+    mocks.store.proxies.Other = {
+      ...proxies().Proxy,
+      name: 'Other',
+      type: 'URLTest',
+      all: ['US', 'FR'],
+      now: 'US',
+    }
+    const scope = effectScope()
+    const controller = scope.run(useNodeController)!
+    controller.selectGroup('Proxy')
+    const run = controller.testGroup()
+    expect(mocks.submit).toHaveBeenCalledOnce()
+    mocks.store.proxies.Other.now = 'FR'
+    await nextTick()
+    const n = cancel.mock.calls.length
+    first.resolve(summary({ total: 2, cancelled: true }))
+    await run
+    scope.stop()
+    expect(n).toBe(0)
+  })
+
+  it('cancels only the test that uses a changed nested upstream', async () => {
+    const pending = [0, 1].map(() => ({
+      ...Promise.withResolvers<ReturnType<typeof summary>>(),
+      cancel: vi.fn(),
+    }))
+    const [hk, jp] = pending as [(typeof pending)[number], (typeof pending)[number]]
+    for (const task of pending)
+      mocks.submit.mockReturnValueOnce({ done: task.promise, cancel: task.cancel })
+    mocks.store.nodeDetours = new Map([
+      ['HK 01', 'relay'],
+      ['relay', 'upstream'],
+    ])
+    mocks.store.proxies.upstream = {
+      ...proxies().Proxy,
+      name: 'upstream',
+      now: 'A',
+      all: ['A', 'B'],
+    }
+    const scope = effectScope()
+    const controller = scope.run(useNodeController)!
+    try {
+      const runs = [controller.testNode('HK 01'), controller.testNode('JP 01')]
+      mocks.store.proxies.upstream.now = 'B'
+      await nextTick()
+      expect(hk.cancel).toHaveBeenCalledOnce()
+      expect(jp.cancel).not.toHaveBeenCalled()
+      hk.resolve(summary({ cancelled: true }))
+      jp.resolve(summary())
+      await Promise.all(runs)
+    } finally {
+      scope.stop()
+      delete mocks.store.nodeDetours
+    }
+  })
 
   it('deduplicates refresh and records refresh failure without losing snapshot', async () => {
     let resolve!: () => void
@@ -189,15 +252,19 @@ describe('useNodeController', () => {
 
   it('filters every chained node instance while keeping literal chain-like names separate', () => {
     mocks.subscriptions.push({
-      id: 'literal-sub', name: 'Another provider',
+      id: 'literal-sub',
+      name: 'Another provider',
       proxies: [{ id: 'literal', tag: 'HK 01 [via Office]', type: 'trojan' }],
     } as App.Subscription)
     mocks.nodeGroups.push({
-      id: 'group-hk', name: 'Hong Kong',
-      resolvedNodes: [{
-        subscription: { name: 'Provider A' },
-        proxy: { id: 'hk', tag: 'HK 01', type: 'vless' },
-      }],
+      id: 'group-hk',
+      name: 'Hong Kong',
+      resolvedNodes: [
+        {
+          subscription: { name: 'Provider A' },
+          proxy: { id: 'hk', tag: 'HK 01', type: 'vless' },
+        },
+      ],
     })
     const runtimeNames = ['HK 01 [via Upstream]', 'HK 01 [via Backup] 2', 'HK 01 [via Office]']
     mocks.store.proxies.Proxy.all = runtimeNames
@@ -413,6 +480,20 @@ describe('useNodeController', () => {
     scope.stop()
   })
 
+  it('sends the filtered snapshot and excludes failures after a successful retry', async () => {
+    const scope = effectScope()
+    const controller = scope.run(useNodeController)!
+    controller.selectGroup('Proxy')
+    controller.query.value = 'JP'
+    mocks.store.proxies['JP 01'].history = [{ time: new Date().toISOString(), delay: 0 }]
+    await controller.testBatch('failed')
+    expect(mocks.submit.mock.calls[0]![0].nodes).toEqual(['JP 01'])
+    expect(controller.targets('failed')).toEqual([])
+    await controller.testBatch('visible', ['HK 01'])
+    expect(mocks.submit.mock.calls[1]![0].nodes).toEqual(['HK 01'])
+    scope.stop()
+  })
+
   it('maps mixed group results and drives batch from summary', async () => {
     mocks.submit.mockImplementationOnce((options: any) => {
       options.onResult({ ok: true, name: 'HK 01', delay: 62, attempts: 2 })
@@ -445,13 +526,21 @@ describe('useNodeController', () => {
 
   it('publishes progress while a group test is still running', async () => {
     const finish = Promise.withResolvers<void>()
-    mocks.submit.mockReturnValueOnce({ done: finish.promise.then(() => summary({ total: 2, completed: 2, success: 2 })), cancel: vi.fn() })
+    mocks.submit.mockReturnValueOnce({
+      done: finish.promise.then(() => summary({ total: 2, completed: 2, success: 2 })),
+      cancel: vi.fn(),
+    })
     const scope = effectScope()
     const controller = scope.run(useNodeController)!
     controller.selectGroup('Proxy')
     const run = controller.testGroup()
     mocks.submit.mock.calls[0]![0].onResult({ name: 'HK 01', ok: true, delay: 12, attempts: 1 })
-    expect(controller.batch.value).toMatchObject({ running: true, completed: 1, total: 2, success: 1 })
+    expect(controller.batch.value).toMatchObject({
+      running: true,
+      completed: 1,
+      total: 2,
+      success: 1,
+    })
     finish.resolve()
     await run
     expect(controller.testingNodes.value.size).toBe(0)
@@ -508,7 +597,7 @@ describe('useNodeController', () => {
 
   it('keeps the selector favorite filter out of the diagnostics node list', async () => {
     vi.stubGlobal('localStorage', {
-      getItem: (key: string) => key === 'gfs.nodes.groupFilter' ? '"__favorites"' : null,
+      getItem: (key: string) => (key === 'gfs.nodes.groupFilter' ? '"__favorites"' : null),
       setItem: vi.fn(),
     })
     const scope = effectScope()

@@ -15,7 +15,6 @@ import { normalizeErrorMessage } from '@/utils/others'
 import { getOutboundRole } from '@/utils/outboundPolicy'
 import {
   filterAndSortNodes,
-  getDelayTestableNodeNames,
   isDelayTestableNode,
   getVisibleGroups,
   resolvePrimaryProxyGroup,
@@ -30,11 +29,14 @@ import type {
   LatencyTaskHandle,
 } from '@/views/HomeView/nodeLatencyScheduler'
 
+import { latencyTargets, type TestScope } from './latencyTargets'
+import { useNodeHealth, useSavedSearches } from './nodeHealth'
 import { useNodeFavorites } from './useNodeFavorites'
 
 export type NodeOperationResult = { ok: true } | { ok: false; error: string }
 
 export interface BatchTestState {
+  scope?: TestScope
   running: boolean
   cancelled: boolean
   total: number
@@ -227,10 +229,54 @@ export const useNodeController = (
   let pollTimer: number | undefined
   let refreshPromise: Promise<void> | undefined
   let groupTask: { handle: LatencyTaskHandle; release: () => void } | undefined
-  const activeHandles = new Set<LatencyTaskHandle>()
+  const activeHandles = new Map<LatencyTaskHandle, { names: string[]; valid: boolean }>()
   const protectedLocalResults = new Set<string>()
   const nodeOwners = new Map<string, Set<symbol>>()
 
+  const searches = useSavedSearches(() => profilesStore.currentProfile?.id || '')
+  const health = useNodeHealth(
+    kernelApiStore,
+    () => appSettingsStore.app.kernel.testUrl || DefaultTestURL,
+    (changed) => {
+      for (const [handle, task] of activeHandles) {
+        if (changed && !task.names.some((name) => changed.has(name))) continue
+        task.valid = false
+        activeHandles.delete(handle)
+        handle.cancel()
+        if (groupTask?.handle === handle) {
+          groupTask.release()
+          groupTask = undefined
+          batch.value = emptyBatch()
+        }
+      }
+      for (const values of [
+        failureTimes,
+        nodeErrors.value,
+        nodePhases.value,
+        localDelays.value,
+        nodeAttempts.value,
+      ]) {
+        if (changed) changed.forEach((name) => values.delete(name))
+        else values.clear()
+      }
+    },
+  )
+  const groupHealth = computed(() =>
+    health.summarize(
+      selectedGroup.value?.all || [],
+      nodes.value.map((n) => n.name),
+      testingNodes.value,
+    ),
+  )
+  const targets = (scope: TestScope, visible = nodes.value.map((n) => n.name)) =>
+    latencyTargets(
+      scope,
+      selectedGroup.value?.all || [],
+      visible,
+      kernelApiStore.proxies,
+      testingNodes.value,
+      health.failed,
+    ).names
   const acquireNodes = (names: string[]) => {
     const token = Symbol('latency-task')
     names.forEach((name) => {
@@ -375,6 +421,7 @@ export const useNodeController = (
     if (disposed) return
     const proxy = kernelApiStore.proxies[result.name]
     if (!proxy) return
+    health.record(result)
     proxy.history ||= []
     proxy.history.push({ delay: result.ok ? result.delay : 0 })
     localDelays.value.set(result.name, result.ok ? result.delay : 0)
@@ -395,17 +442,28 @@ export const useNodeController = (
   }
 
   const submit = (names: string[], onResult: (result: LatencyResult) => void = applyResult) => {
+    const context = health.context.value
+    // The scheduler may report initial state synchronously inside submit.
+    const task = { names, valid: true }
+    const current = () => !disposed && task.valid && context === health.context.value
     const release = acquireNodes(names)
     const handle = nodeLatencyScheduler.submit({
       nodes: names,
       url: appSettingsStore.app.kernel.testUrl || DefaultTestURL,
       timeout: appSettingsStore.app.kernel.testTimeout || DefaultTestTimeout,
       concurrency: appSettingsStore.app.kernel.concurrencyLimit || DefaultConcurrencyLimit,
-      onState: applyState,
-      onResult,
+      onState: (name, phase) => {
+        if (current()) applyState(name, phase)
+      },
+      onResult: (result) => {
+        if (current()) onResult(result)
+      },
     })
-    activeHandles.add(handle)
-    void handle.done.finally(() => activeHandles.delete(handle))
+    activeHandles.set(handle, task)
+    void handle.done.finally(() => {
+      task.valid = false
+      activeHandles.delete(handle)
+    })
     return { handle, release }
   }
 
@@ -435,13 +493,12 @@ export const useNodeController = (
     }
   }
 
-  const testGroup = async () => {
+  const testGroup = () => testBatch('group')
+  const testBatch = async (scope: TestScope, visible?: string[]) => {
     if (batch.value.running || !selectedGroup.value) return
-
-    const names = [
-      ...new Set(getDelayTestableNodeNames(selectedGroup.value, kernelApiStore.proxies)),
-    ].filter((name) => !testingNodes.value.has(name))
+    const names = targets(scope, visible)
     batch.value = {
+      scope,
       running: true,
       cancelled: false,
       total: names.length,
@@ -456,7 +513,7 @@ export const useNodeController = (
 
     const progress = batch.value
     const task = submit(names, (result) => {
-      if (disposed) return
+      if (disposed || progress !== batch.value || progress.cancelled) return
       applyResult(result)
       progress.completed++
       if (result.ok) progress.success++
@@ -511,7 +568,7 @@ export const useNodeController = (
 
   onScopeDispose(() => {
     disposed = true
-    activeHandles.forEach((handle) => handle.cancel())
+    activeHandles.forEach((_, handle) => handle.cancel())
     stopPolling()
   })
 
@@ -545,6 +602,10 @@ export const useNodeController = (
     switchNode,
     testNode,
     testGroup,
+    testBatch,
+    targets,
+    groupHealth,
+    searches,
     cancelGroupTest,
     startPolling,
     stopPolling,

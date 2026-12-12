@@ -4,7 +4,12 @@ type WebSocketsOptions = {
   beforeConnect?: () => void
 }
 
-type Options = { url: string; cb: (data: any) => void; params?: Record<string, any> }
+type Options = {
+  url: string
+  cb: (data: any) => void
+  params?: Record<string, any>
+  onDisconnect?: () => void
+}
 
 export class WebSockets {
   public base: string
@@ -56,6 +61,7 @@ export class WebSockets {
       socket.onclose = () => {
         if (!active || revision !== generation || socket !== ws) return
         ws = null
+        options.onDisconnect?.()
         clearReconnect()
         reconnectTimer = setTimeout(() => {
           reconnectTimer = undefined

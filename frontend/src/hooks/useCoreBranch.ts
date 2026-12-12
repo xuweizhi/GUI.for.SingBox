@@ -259,7 +259,7 @@ export const useCoreBranch = (isAlpha = false) => {
   const restartCore = async () => {
     if (!kernelApiStore.running) return
     try {
-      await kernelApiStore.restartCore()
+      await kernelApiStore.restartCore(undefined, false, true)
       downloadCompleted.value = false
     } catch (error: any) {
       message.error(error)

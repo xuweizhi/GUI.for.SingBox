@@ -7,6 +7,10 @@ import {
 
 import { sampleID } from '@/utils'
 
+export const GetStatisticsStatus = Bridge.GetStatisticsStatus
+export const QueryStatistics = Bridge.QueryStatistics
+export const SetStatisticsOptions = Bridge.SetStatisticsOptions
+export const ClearStatistics = Bridge.ClearStatistics
 export const RestartApp = Bridge.RestartApp
 
 export const GetEnv = (): Promise<App.AppEnv> => Bridge.GetEnv()
@@ -46,7 +50,17 @@ export interface ScheduledTaskWorkerStatus {
   managedTaskIds?: string[]
 }
 
+export interface SubscriptionApplication {
+  batch: string
+  state: 'applied' | 'restored' | 'pending' | 'unchanged' | 'recoveryFailed'
+  reason?: string
+  tested?: number
+  failed?: number
+  skipped?: number
+  errors?: Record<string, number>
+}
 export interface ScheduledTaskWorkerLogRecord {
+  application?: SubscriptionApplication
   source?: 'backend' | 'frontend'
   type?: string
   id?: string

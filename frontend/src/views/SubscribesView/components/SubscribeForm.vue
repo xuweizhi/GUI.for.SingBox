@@ -376,6 +376,27 @@ defineExpose({ modalSlots })
         </Button>
       </Divider>
       <div v-show="showMore" :id="advancedId">
+        <div class="form-item">
+          {{ t('subscribes.apply.policy') }}
+          <select
+            :aria-label="t('subscribes.apply.policy')"
+            :value="sub.updatePolicy || 'inherit'"
+            class="policy"
+            @change="
+              sub.updatePolicy = ($event.target as HTMLSelectElement)
+                .value as App.Subscription['updatePolicy']
+            "
+          >
+            <option
+              v-for="choice in ['inherit', 'save', 'apply', 'apply-test']"
+              :key="choice"
+              :value="choice"
+            >
+              {{ t('subscribes.apply.' + choice) }}
+            </option>
+          </select>
+        </div>
+        <p class="text-muted text-12">{{ t('subscribes.apply.help') }}</p>
       <div v-if="isRemote" class="form-item">
         {{ t('subscribe.decryptPassword') }}
         <div class="w-full">
@@ -538,6 +559,14 @@ defineExpose({ modalSlots })
   border: 1px solid var(--surface-border, var(--border-color));
   background: var(--surface-bg, var(--card-bg));
   resize: vertical;
+}
+.policy {
+  color: inherit;
+  background: var(--surface-bg);
+  padding: 6px;
+  max-width: 100%;
+  border: 1px solid var(--surface-border);
+  border-radius: 6px;
 }
 .advanced-chevron {
   transition: transform 0.2s ease;

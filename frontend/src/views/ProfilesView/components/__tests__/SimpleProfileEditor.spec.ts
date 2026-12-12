@@ -129,7 +129,13 @@ describe('SimpleProfileEditor', () => {
             template: '<button v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>',
           },
           Switch: true,
-          Select: true,
+          Select: {
+            props:['modelValue','options'],
+            emits:['update:modelValue'],
+            template:`<select :value="modelValue" @change="$emit('update:modelValue',$event.target.value)">
+              <option v-for="o in options" :key="o.value" :value="o.value">{{o.label}}</option>
+            </select>`,
+          },
           Radio: {
             props: ['modelValue', 'options'],
             template:
@@ -151,11 +157,18 @@ describe('SimpleProfileEditor', () => {
 
     await wrapper.get('[data-testid="edit-service-rule-rule-custom-domain"]').trigger('click')
     await wrapper.get('[data-testid="edit-service-rule-payload"]').setValue('claude.ai')
+    await wrapper.get('[data-testid="service-dns"]').setValue('Remote-DNS')
     await wrapper.get('[data-radio="direct"]').trigger('click')
     await wrapper.get('[data-testid="modal-ok"]').trigger('click')
 
     const updated = profile.route.rules.find((r) => r.id === 'rule-custom-domain')!
     expect(updated.payload).toBe('claude.ai')
+    expect(updated.service_dns_server_id).toBe('Remote-DNS')
+    expect(updated.server).toBe('')
+    await wrapper.get('[data-testid="edit-service-rule-rule-custom-domain"]').trigger('click')
+    await wrapper.get('[data-testid="service-dns"]').setValue('')
+    await wrapper.get('[data-testid="modal-ok"]').trigger('click')
+    expect(updated.service_dns_server_id).toBeUndefined()
     expect(updated.outbound).toBe('outbound-direct')
     wrapper.unmount()
   })

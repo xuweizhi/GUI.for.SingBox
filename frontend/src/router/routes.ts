@@ -53,6 +53,12 @@ const routes: RouteRecordRaw[] = [
     meta: { name: 'home.overview.tabLogs', icon: 'log', group: 'control' },
   },
   {
+    path: '/statistics',
+    name: 'Statistics',
+    component: () => import('@/views/StatisticsView/index.vue'),
+    meta: { name: 'router.statistics', icon: 'statistics', group: 'control' },
+  },
+  {
     path: '/netcheck',
     name: 'NetCheck',
     component: NetCheckView,

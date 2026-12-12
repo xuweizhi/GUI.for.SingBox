@@ -28,6 +28,7 @@ type headlessCoreConfig struct {
 	Experimental struct {
 		ClashAPI struct {
 			ExternalController string `json:"external_controller"`
+			Secret             string `json:"secret"`
 		} `json:"clash_api"`
 	} `json:"experimental"`
 }

@@ -9,6 +9,9 @@ import NodeCard from '@/components/_common/NodeCard.vue'
 
 import type { NodeController } from '@/views/HomeView/useNodeController'
 
+import HealthSummary from './HealthSummary.vue'
+import LatencyScope from './LatencyScope.vue'
+
 const props = defineProps<{ controller: NodeController }>()
 const open = defineModel<boolean>('open', { default: false })
 const emit = defineEmits<{ openPreProxy: [] }>()
@@ -146,6 +149,13 @@ const openRoutePolicies = async () => {
         :placeholder="t('common.keywords')"
         class="node-search flex-1 min-w-128"
       />
+      <Button
+        v-if="controller.searches && query.trim()"
+        size="small"
+        type="text"
+        @click="controller.searches.change(query)"
+        >{{ t('home.nodes.saveSearch') }}</Button
+      >
       <Select
         v-model="nodeGroupFilter"
         :options="nodeGroupFilterOptions"
@@ -159,13 +169,21 @@ const openRoutePolicies = async () => {
         icon="speedTest"
         size="small"
         type="primary"
+        :disabled="controller.targets?.('group').length === 0"
+        :title="controller.targets?.('group').length === 0 ? t('home.nodes.noTargets') : undefined"
         @click="controller.testGroup"
       >
         {{ t('home.nodes.testGroup') }}
       </Button>
       <Button v-else data-action="cancel-test" size="small" @click="controller.cancelGroupTest">
-        {{ t('common.cancel') }}
+        {{ t('common.cancel') }} · {{ t('home.nodes.' + (batch.scope || 'group')) }}
       </Button>
+      <LatencyScope
+        v-if="!batch.running && controller.targets"
+        :visible="controller.targets('visible').length"
+        :failed="controller.targets('failed').length"
+        @run="controller.testBatch($event)"
+      />
       <Button
         v-if="controller.activePreProxy?.value"
         data-action="open-pre-proxy"
@@ -194,6 +212,24 @@ const openRoutePolicies = async () => {
       </div>
     </div>
 
+    <div v-if="controller.searches?.saved.value.length" class="flex flex-wrap gap-4 mb-8">
+      <span v-for="item in controller.searches.saved.value" :key="item" class="saved-query">
+        <button type="button" @click="query = item">{{ item }}</button>
+        <button
+          type="button"
+          :aria-label="t('common.delete') + ' ' + item"
+          @click="controller.searches.change(item, true)"
+        >
+          ×
+        </button>
+      </span>
+    </div>
+    <HealthSummary
+      v-if="controller.groupHealth"
+      :health="controller.groupHealth.value"
+      recommend
+      class="mb-8"
+    />
     <div v-if="readonlyMode" class="readonly-banner rounded-8 p-10 mb-8 text-12">
       {{ t(readonlyMessage) }}
     </div>
@@ -258,6 +294,26 @@ const openRoutePolicies = async () => {
 </template>
 
 <style lang="less" scoped>
+.saved-query {
+  display: inline-flex;
+  max-width: 100%;
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.saved-query button {
+  padding: 3px 8px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  border: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.saved-query button:hover {
+  background: var(--surface-bg);
+}
 .node-toolbar {
   background: var(--surface-elevated-bg, var(--modal-bg));
   border-bottom: 1px solid var(--surface-border, var(--border-color));

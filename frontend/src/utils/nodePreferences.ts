@@ -15,7 +15,7 @@ export const makeNodeCatalog = (
   profileId,
   nodes: Array.from(keys),
 })
-export type NodeCatalog = ReturnType<typeof makeNodeCatalog>
+export type NodeCatalog = ReturnType<typeof makeNodeCatalog> & {subscriptionVersions?:Record<string,string>}
 
 export const readNodeCatalog = (
   configText: string,

@@ -84,7 +84,12 @@ const source = ref('')
 const availableNodes = computed(() => {
   const query = keywords.value.trim().toLowerCase()
   return subscribesStore.subscribes
-    .filter((sub) => !source.value || sub.id === source.value)
+    .filter((sub) =>
+      group.value.mode === 'manual'
+        ? !source.value || sub.id === source.value
+        : !sub.disabled &&
+          (group.value.source_scope === 'all' || group.value.subscription_ids.includes(sub.id)),
+    )
     .flatMap((subscription) =>
       subscription.proxies.flatMap((proxy) => {
         const text = `${subscription.name} ${proxy.tag} ${proxy.type}`.toLowerCase()
@@ -93,6 +98,28 @@ const availableNodes = computed(() => {
     )
 })
 const resolution = computed(() => resolveNodeGroup(group.value, subscribesStore.subscribes))
+const dependencies = computed(() => (props.id ? nodeGroupsStore.getDependencies(props.id) : []))
+const overflow = computed(
+  () => resolution.value.exceptions?.filter((item) => item.status === 'overflow').length ?? 0,
+)
+function setException(
+  subscriptionId: string,
+  nodeId: string,
+  tag: string,
+  field?: 'pinned_members' | 'excluded_members',
+) {
+  for (const key of ['pinned_members', 'excluded_members'] as const) {
+    group.value[key] = (group.value[key] ?? []).filter(
+      (item) => item.subscription_id !== subscriptionId || item.node_id !== nodeId,
+    )
+  }
+  if (field)
+    group.value[field]!.push({
+      subscription_id: subscriptionId,
+      node_id: nodeId,
+      last_known_tag: tag,
+    })
+}
 const matchExplanation = (node: ResolvedNodeGroupNode) => {
   if (!node.match) return ''
   const reason = t(
@@ -139,6 +166,10 @@ const clearMissing = () => {
       subscriptions.get(member.subscription_id)?.proxies.some((node) => node.id === member.node_id),
     )
   } else {
+    for (const item of resolution.value.exceptions ?? []) {
+      if (item.status === 'missing')
+        setException(item.member.subscription_id, item.member.node_id, item.label)
+    }
     group.value.subscription_ids = group.value.subscription_ids.filter((id) =>
       subscriptions.has(id),
     )
@@ -173,6 +204,7 @@ const handleSave = async () => {
     if (group.value.source_scope === 'selected' && group.value.subscription_ids.length === 0) {
       return invalid('sources', t('common.selectAtLeast', [1]))
     }
+    if (overflow.value) return invalid('limit', t('nodeGroups.tooManyPins', [overflow.value]))
     const invalidFilter = resolution.value.issues.find((issue) => issue.type === 'invalid-filter')
     if (invalidFilter) {
       return invalid(invalidFilter.field, t('nodeGroups.issues.invalid-filter'))
@@ -348,16 +380,60 @@ defineExpose({ modalSlots })
             }}</small>
           </div>
         </div>
-        <div class="form-item">
+        <div class="form-item" :data-invalid="overflow > 0">
           {{ t('nodeGroups.maxNodes') }}
           <Input v-model="group.max_nodes" type="number" :min="0" />
+        </div>
+        <small v-if="overflow" class="field-error" role="alert">{{
+          t('nodeGroups.tooManyPins', [overflow])
+        }}</small>
+        <Divider>{{ t('nodeGroups.exceptions') }}</Divider>
+        <div
+          v-for="item in resolution.exceptions"
+          :key="item.key"
+          class="flex items-center gap-6 text-12"
+        >
+          <span class="flex-1 break-all"
+            >{{ item.label }} · {{ t('nodeGroups.exception.' + item.status) }}</span
+          >
+          <Button
+            size="small"
+            :data-restore="item.member.node_id"
+            @click="setException(item.member.subscription_id, item.member.node_id, item.label)"
+            >{{ t('nodeGroups.restore') }}</Button
+          >
+        </div>
+        <Input v-model="keywords" :placeholder="t('nodeGroups.search')" clearable />
+        <div class="overflow-y-auto" style="max-height: 240px">
+          <div
+            v-for="{ subscription, proxy } in availableNodes"
+            :key="nodeGroupNodeKey(subscription.id, proxy.id)"
+            class="flex items-center gap-6 mb-4"
+          >
+            <span class="flex-1 break-all text-12">{{ subscription.name }} / {{ proxy.tag }}</span>
+            <Button
+              size="small"
+              :data-pin="proxy.id"
+              @click="setException(subscription.id, proxy.id, proxy.tag, 'pinned_members')"
+              >{{ t('nodeGroups.pin') }}</Button
+            >
+            <Button
+              size="small"
+              :data-exclude="proxy.id"
+              @click="setException(subscription.id, proxy.id, proxy.tag, 'excluded_members')"
+              >{{ t('nodeGroups.omit') }}</Button
+            >
+          </div>
         </div>
       </template>
     </section>
     <aside class="group-preview surface-panel p-12">
       <template v-if="preProxyChain">
         <Divider>{{ t('nodeGroups.preProxyChain') }}</Divider>
-        <div class="flex flex-wrap items-center gap-4 text-12 mb-8" data-testid="node-group-chain-preview">
+        <div
+          class="flex flex-wrap items-center gap-4 text-12 mb-8"
+          data-testid="node-group-chain-preview"
+        >
           <Tag size="small">{{ t('nodeGroups.preProxyChainFlow') }}</Tag>
           <template v-for="hop in preProxyChain.hops" :key="hop.id">
             <span class="text-muted">→</span>
@@ -381,9 +457,16 @@ defineExpose({ modalSlots })
           }}
         </div>
       </template>
+      <div v-if="dependencies.length" class="text-12">
+        {{ t('nodeGroups.affected') }}
+        <div v-for="dep in dependencies" :key="dep.profileId + dep.outboundId">
+          {{ [dep.profileName, dep.outboundName, dep.viaGroupName].filter(Boolean).join(' → ') }}
+        </div>
+      </div>
       <Divider>{{ t('nodeGroups.resolved') }} · {{ resolution.nodes.length }}</Divider>
       <div class="flex flex-wrap gap-6">
         <div v-for="node in resolution.nodes" :key="node.key" class="min-w-0 max-w-full">
+          <Tag v-if="node.pinned" size="small">{{ t('nodeGroups.exception.pinned') }}</Tag>
           <Tag color="blue">{{ node.proxy.tag }} · {{ node.subscription.name }}</Tag>
           <div
             v-if="node.match"

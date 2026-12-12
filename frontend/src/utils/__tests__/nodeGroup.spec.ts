@@ -35,6 +35,39 @@ const group = (overrides: Partial<App.NodeGroup> = {}): App.NodeGroup => ({
 })
 
 describe('node-group resolution', () => {
+  it('resolves pins before regex and exclusions before pins without falling back to names', () => {
+    const member = (id: string) => ({ node_id: id, subscription_id: 'a', last_known_tag: 'HK' })
+    const source = subscription(
+      'a',
+      ['1', '2', '3', '4', '7'].map((id) => ({
+        id,
+        tag: id === '7' ? 'backup' : 'HK',
+        type: 'ss',
+      })),
+    )
+    const config = group({
+      mode: 'filter',
+      include: 'HK',
+      exclude: 'backup',
+      max_nodes: 3,
+      pinned_members: ['7', '7', '2'].map(member),
+      excluded_members: [member('2')],
+    })
+    const resolve = () => resolveNodeGroup(config, [source])
+    expect(resolve().nodes.map((n) => n.proxy.id)).toEqual(['7', '1', '3'])
+    expect(resolve().exceptions?.map((item) => item.status)).toEqual(['override', 'conflict'])
+    source.proxies.pop()
+    expect(resolve().nodes.map((n) => n.proxy.id)).toEqual(['1', '3', '4'])
+    expect(resolve().exceptions?.[0]?.status).toBe('missing')
+    config.pinned_members = ['4', '3', '1'].map(member)
+    config.max_nodes = 1
+    expect(resolve().nodes.map((n) => n.proxy.id)).toEqual(['4'])
+    expect(resolve().exceptions?.filter((e) => e.status === 'overflow')).toHaveLength(2)
+    source.disabled = true
+    expect(resolve().nodes).toEqual([])
+    expect(resolve().exceptions?.[0]?.status).toBe('inactive')
+  })
+
   it('preserves manual order, deduplicates members, and reports unresolved members', () => {
     const subscriptions = [
       subscription('alpha', [

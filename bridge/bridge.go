@@ -106,6 +106,7 @@ func (a *App) GetInterfaces() FlagResult {
 func extractEmbeddedFiles(fs embed.FS) {
 	workerDst := resolvePath(scheduledTaskWorkerScriptDst)
 	proxyUtilsDst := resolvePath(scheduledTaskWorkerProxyUtilsDst)
+	extractEmbeddedFile(fs, scheduledTaskWorkerGenerationSrc, resolvePath(scheduledTaskWorkerGenerationDst))
 	extractEmbeddedFile(fs, scheduledTaskWorkerYamlSrc, resolvePath(scheduledTaskWorkerYamlDst))
 	extractEmbeddedFile(fs, scheduledTaskWorkerScriptSrc, workerDst)
 	extractEmbeddedFile(fs, scheduledTaskWorkerProxyUtilsSrc, proxyUtilsDst)

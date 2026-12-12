@@ -188,12 +188,14 @@ export const onLogs = createCoreWSHandlerRegister('logs')
 export const onMemory = createCoreWSHandlerRegister('memory')
 export const onTraffic = createCoreWSHandlerRegister('traffic')
 export const onConnections = createCoreWSHandlerRegister('connections')
-export const initWebsocket = () => {
+export const initWebsocket = (onDisconnect?: () => void) => {
   destroyWebsocket()
   Object.values(wsChannels).forEach((channel) => {
     const { connect, disconnect } = websocket.createWS({
       url: channel.url,
       params: channel.params,
+      // The logs stream is always subscribed. Check ownership only once per disconnect.
+      onDisconnect: channel === wsChannels.logs ? onDisconnect : undefined,
       cb: (data) => channel.handlers.forEach((cb) => cb(data)),
     })
     channel.connect = connect

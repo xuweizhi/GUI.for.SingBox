@@ -247,19 +247,22 @@ func makeDNSProbeConfig(req dnsProbeRequest, runtime probeRuntime, secret string
 var probeListener = regexp.MustCompile(`restful api listening at (127\.0\.0\.1:[0-9]+)`)
 var probeSlots = make(chan struct{}, 4)
 
-func runDNSProbe(ctx context.Context, executable string, config dnsObject, secret, domain, queryType string) (dnsProbeResult, error) {
-	dir, err := os.MkdirTemp("", "gfs-dns-probe-")
+// runIsolatedProbe owns the temporary directory, child and log reader until
+// the caller finishes its loopback request. Never expose child logs to IP lookups.
+func runIsolatedProbe[T any](ctx context.Context, executable string, config dnsObject, listener *regexp.Regexp, action func(string) (T, error)) (T, error) {
+	var zero T
+	dir, err := os.MkdirTemp("", "gfs-probe-")
 	if err != nil {
-		return dnsProbeResult{}, err
+		return zero, err
 	}
 	defer os.RemoveAll(dir)
 	data, err := json.Marshal(config)
 	if err != nil {
-		return dnsProbeResult{}, err
+		return zero, err
 	}
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, data, 0600); err != nil {
-		return dnsProbeResult{}, err
+		return zero, err
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -268,11 +271,11 @@ func runDNSProbe(ctx context.Context, executable string, config dnsObject, secre
 	cmd.Dir = dir
 	output, err := cmd.StdoutPipe()
 	if err != nil {
-		return dnsProbeResult{}, err
+		return zero, err
 	}
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
-		return dnsProbeResult{}, err
+		return zero, err
 	}
 	type startup struct{ addr, failure string }
 	started := make(chan startup, 1)
@@ -287,7 +290,7 @@ func runDNSProbe(ctx context.Context, executable string, config dnsObject, secre
 				continue
 			}
 			last = scanner.Text()
-			if m := probeListener.FindStringSubmatch(last); m != nil {
+			if m := listener.FindStringSubmatch(last); m != nil {
 				started <- startup{addr: m[1]}
 				announced = true
 			}
@@ -305,13 +308,24 @@ func runDNSProbe(ctx context.Context, executable string, config dnsObject, secre
 	var addr string
 	select {
 	case <-ctx.Done():
-		return dnsProbeResult{}, ctx.Err()
+		return zero, ctx.Err()
 	case s := <-started:
 		if s.addr == "" {
-			return dnsProbeResult{}, fmt.Errorf("DNS probe core did not start: %s", s.failure)
+			return zero, fmt.Errorf("probe core did not start: %s", s.failure)
 		}
 		addr = s.addr
 	}
+
+	return action(addr)
+}
+
+func runDNSProbe(ctx context.Context, executable string, config dnsObject, secret, domain, queryType string) (dnsProbeResult, error) {
+	return runIsolatedProbe(ctx, executable, config, probeListener, func(addr string) (dnsProbeResult, error) {
+		return requestDNSProbe(ctx, addr, secret, domain, queryType)
+	})
+}
+
+func requestDNSProbe(ctx context.Context, addr, secret, domain, queryType string) (dnsProbeResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/dns/query?"+url.Values{"name": {domain}, "type": {queryType}}.Encode(), nil)
 	if err != nil {
 		return dnsProbeResult{}, err

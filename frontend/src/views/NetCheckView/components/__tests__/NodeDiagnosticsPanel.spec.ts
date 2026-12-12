@@ -4,6 +4,7 @@ import { computed, ref } from 'vue'
 
 import NodeDiagnosticsPanel from '@/views/NetCheckView/components/NodeDiagnosticsPanel.vue'
 
+vi.mock('@/bridge/browser/shared/webui',()=>({invokeBridge:vi.fn()}))
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({ t: (key: string) => key }),
 }))
@@ -40,6 +41,8 @@ const createController = () => ({
   testingNodes: ref(new Set<string>()),
   switchNode: vi.fn().mockResolvedValue({ ok: true }),
   testNode: vi.fn().mockResolvedValue({ ok: true }),
+  targets: () => ['HK 01'],
+  testBatch: vi.fn(),
   testGroup: vi.fn().mockResolvedValue(undefined),
   cancelGroupTest: vi.fn(),
   selectGroup: vi.fn(),
@@ -60,7 +63,11 @@ describe('NodeDiagnosticsPanel', () => {
         },
       },
       global: {
+        directives: { tips: {} },
         stubs: {
+          Progress: true,
+          Input: true,
+          Tag: true,
           Card: { template: '<div><slot /></div>' },
           Button: true,
           Select: true,
@@ -88,7 +95,11 @@ describe('NodeDiagnosticsPanel', () => {
     const wrapper = mount(NodeDiagnosticsPanel, {
       props: { controller: createController() as never, coreReady: true },
       global: {
+        directives: { tips: {} },
         stubs: {
+          Progress: true,
+          Input: true,
+          Tag: true,
           Card: { template: '<div><slot /><slot name="extra" /></div>' },
           Button: { template: '<button v-bind="$attrs"><slot /></button>' },
           Select: true,
@@ -108,7 +119,11 @@ describe('NodeDiagnosticsPanel', () => {
     const wrapper = mount(NodeDiagnosticsPanel, {
       props: { controller: controller as never, coreReady: true },
       global: {
+        directives: { tips: {} },
         stubs: {
+          Progress: true,
+          Input: true,
+          Tag: true,
           Card: { template: '<div><slot /><slot name="extra" /></div>' },
           Button: { template: '<button v-bind="$attrs"><slot /></button>' },
           Select: true,
@@ -120,6 +135,8 @@ describe('NodeDiagnosticsPanel', () => {
 
     await wrapper.get('[data-delay="HK 01"]').trigger('keydown', { key: 'Enter' })
     expect(controller.switchNode).not.toHaveBeenCalled()
+    await wrapper.get('[data-action="test-scope"]').setValue('visible')
+    expect(controller.testBatch).toHaveBeenCalledWith('visible', ['HK 01'])
     await wrapper.get('[data-action="test-group"]').trigger('click')
     await wrapper.get('[data-node="HK 01"]').trigger('click')
     await wrapper.get('[data-delay="HK 01"]').trigger('click')

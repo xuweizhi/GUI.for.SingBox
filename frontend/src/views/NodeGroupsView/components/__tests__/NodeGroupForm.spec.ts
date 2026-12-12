@@ -85,6 +85,20 @@ describe('NodeGroupForm', () => {
     expect(wrapper.text()).toContain('JP 01 · Provider A')
   })
 
+  it('edits exceptions without mutating the original or changing mode', async () => {
+    const store = useNodeGroupsStore()
+    store.nodeGroups = [group('filter')]
+    const wrapper = mountForm('group-filter')
+    await wrapper.get('[data-pin="node-b"]').trigger('click')
+    expect(wrapper.text()).toContain('JP 01 · Provider A')
+    expect(wrapper.text()).toContain('nodeGroups.exception.override')
+    await wrapper.get('[data-exclude="node-b"]').trigger('click')
+    expect(wrapper.text()).not.toContain('JP 01 · Provider A')
+    await wrapper.get('[data-restore="node-b"]').trigger('click')
+    expect(wrapper.find('[data-restore]').exists()).toBe(false)
+    expect(store.nodeGroups[0]).toEqual(group('filter'))
+  })
+
   it('renders dynamic source/filter controls and their resolved preview', () => {
     useNodeGroupsStore().nodeGroups = [group('filter')]
     const wrapper = mountForm('group-filter')

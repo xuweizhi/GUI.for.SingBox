@@ -26,6 +26,29 @@ export default defineConfig(() => {
               },
             },
           })
+          const source = (path: string) => fileURLToPath(new URL('./src/' + path, import.meta.url))
+          await build({
+            configFile: false,
+            publicDir: false,
+            resolve: {
+              alias: [
+                { find: 'js-md5', replacement: source('worker/digest.ts') },
+                { find: /^@\/(bridge|stores)$/, replacement: source('worker/noBrowser.ts') },
+                { find: /^@\/utils$/, replacement: source('worker/imports.ts') },
+                { find: '@', replacement: source('').replace(/\/$/, '') },
+              ],
+            },
+            build: {
+              outDir: 'dist/taskworker',
+              emptyOutDir: false,
+              rolldownOptions: { external: ['node:crypto'] },
+              lib: {
+                entry: source('worker/generation.ts'),
+                formats: ['es'],
+                fileName: () => 'generation.mjs',
+              },
+            },
+          })
         },
       },
     ],

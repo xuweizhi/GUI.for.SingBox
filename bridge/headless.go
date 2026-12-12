@@ -123,9 +123,16 @@ func RunHeadless(ctx context.Context, assets embed.FS, app *App, options Headles
 		shutdown:   make(chan struct{}),
 		listenAddr: listener.Addr().String(),
 	}
-	if err := app.startHeadlessCoreIfNeeded(); err != nil {
-		log.Printf("Headless core startup skipped: %v", err)
+	if handled, recoveryErr := app.recoverCoreApply(); recoveryErr != nil {
+		log.Printf("Core recovery paused: %v", recoveryErr)
+	} else if !handled {
+		if err := app.startHeadlessCoreIfNeeded(); err != nil {
+			log.Printf("Headless core startup skipped: %v", err)
+		}
 	}
+	app.statistics = newStatisticsService(resolvePath("data"))
+	stopStatistics := app.statistics.start(ctx, app.statisticsSnapshot)
+	defer stopStatistics()
 	if err := app.StartScheduledTaskWorker(); err != nil {
 		log.Printf("Scheduled task worker unavailable: %v", err)
 	}
@@ -228,6 +235,7 @@ func rpcRequiresBackupLock(method string) bool {
 		"KillProcess",
 		"ListServer",
 		"ProbeDNS",
+		"ProbeExit",
 		"ProcessInfo",
 		"ProcessMemory",
 		"Requests",
@@ -288,6 +296,15 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 		if err := decodeRPCArgs(req.Args, &executable, &args, &outEvent, &endEvent, &options); err != nil {
 			return nil, err
 		}
+		if isCoreExecRequest(executable, options) {
+			if !a.lifecycle.TryLock() {
+				return nil, errors.New("core operation in progress")
+			}
+			defer a.lifecycle.Unlock()
+			if err := checkCoreRecovery(); err != nil {
+				return nil, err
+			}
+		}
 		return a.ExecBackground(executable, args, outEvent, endEvent, options), nil
 	case "FileExists":
 		var value string
@@ -301,6 +318,48 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 			return nil, err
 		}
 		return a.FileSHA256(value), nil
+	case "GetStatisticsStatus", "SetStatisticsOptions", "QueryStatistics", "ClearStatistics":
+		if a.statistics == nil {
+			return nil, errors.New("statistics unavailable")
+		}
+		switch req.Method {
+		case "GetStatisticsStatus":
+			if err := decodeRPCArgs(req.Args); err != nil {
+				return nil, err
+			}
+			return a.statistics.getStatus(), nil
+		case "SetStatisticsOptions":
+			var opts statisticsOptions
+			var version string
+			if err := decodeRPCArgs(req.Args, &opts, &version); err != nil {
+				return nil, err
+			}
+			return a.statistics.configure(opts, version)
+		case "QueryStatistics":
+			var query statisticsQuery
+			if err := decodeRPCArgs(req.Args, &query); err != nil {
+				return nil, err
+			}
+			return a.statistics.query(query)
+		default:
+			var confirmed bool
+			var version string
+			if err := decodeRPCArgs(req.Args, &confirmed, &version); err != nil {
+				return nil, err
+			}
+			return a.statistics.clear(confirmed, version)
+		}
+	case "CoreApplySnapshot":
+		if err := decodeRPCArgs(req.Args); err != nil {
+			return nil, err
+		}
+		return a.applySnapshot()
+	case "ApplyCoreCandidate":
+		var candidate coreApplyRequest
+		if err := decodeRPCArgs(req.Args, &candidate); err != nil {
+			return nil, err
+		}
+		return a.applyCandidate(candidate)
 	case "CoreStartTime":
 		if err := decodeRPCArgs(req.Args); err != nil {
 			return nil, err
@@ -317,12 +376,21 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 		if err := decodeRPCArgs(req.Args, &branch, &args); err != nil {
 			return nil, err
 		}
+		// A transient gap during a switch is not a confirmed exit.
+		if !a.lifecycle.TryLock() {
+			return nil, errors.New("core operation in progress")
+		}
+		defer a.lifecycle.Unlock()
 		return a.findOwnedCore(branch, args), nil
 	case "StopOwnedCore":
 		var pid, timeout int
 		if err := decodeRPCArgs(req.Args, &pid, &timeout); err != nil {
 			return nil, err
 		}
+		if !a.lifecycle.TryLock() {
+			return nil, errors.New("core operation in progress")
+		}
+		defer a.lifecycle.Unlock()
 		return nil, a.stopOwnedCore(pid, timeout)
 	case "FindListeningProcess":
 		var port uint32
@@ -499,6 +567,12 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 			return nil, err
 		}
 		return a.RunScheduledTaskWorker(value), nil
+	case "ProbeExit":
+		var probe exitProbeRequest
+		if err := decodeRPCArgs(req.Args, &probe); err != nil {
+			return nil, err
+		}
+		return a.probeExit(probe), nil
 	case "ProbeDNS":
 		var probe dnsProbeRequest
 		if err := decodeRPCArgs(req.Args, &probe); err != nil {

@@ -240,17 +240,18 @@ export const restoreProfile = (
   const rawPreserveDnsRules =
     preserveSources &&
     JSON.stringify(config.dns?.rules || []) === JSON.stringify(baseline!.dns?.rules || [])
-  const hasQuickRules = Boolean(
-    profile?.route.quick_rules &&
-      (profile.route.quick_rules.direct.length ||
-        profile.route.quick_rules.proxy.length ||
-        profile.route.quick_rules.block.length),
-  )
-  // Keep quick_rules intact only when both route and DNS rules stayed untouched;
-  // otherwise restore both from config so compiled quick rules are neither dropped nor duplicated.
-  const preserveQuickRules = hasQuickRules && rawPreserveRouteRules && rawPreserveDnsRules
-  const preserveRouteRules = hasQuickRules ? preserveQuickRules : rawPreserveRouteRules
-  const preserveDnsRules = hasQuickRules ? preserveQuickRules : rawPreserveDnsRules
+  const hasDerivedRules =
+    profile?.route.rules.some((rule) => !!rule.service_dns_server_id) ||
+    Boolean(
+      profile?.route.quick_rules &&
+        (profile.route.quick_rules.direct.length ||
+          profile.route.quick_rules.proxy.length ||
+          profile.route.quick_rules.block.length),
+    )
+  // Restore edited route and DNS rules together to avoid duplicating derived rules.
+  const preserveQuickRules = hasDerivedRules && rawPreserveRouteRules && rawPreserveDnsRules
+  const preserveRouteRules = hasDerivedRules ? preserveQuickRules : rawPreserveRouteRules
+  const preserveDnsRules = hasDerivedRules ? preserveQuickRules : rawPreserveDnsRules
 
   const restoredInbounds = restoreInbounds(config.inbounds || [], InboundsIds)
   if (profile) {

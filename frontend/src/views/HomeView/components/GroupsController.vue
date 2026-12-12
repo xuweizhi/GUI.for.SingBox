@@ -12,11 +12,7 @@ import {
 import { useBool } from '@/hooks'
 import { useAppSettingsStore, useKernelApiStore, useProfilesStore } from '@/stores'
 import { ignoredError, sleep, handleUseProxy, message, buildSmartRegExp } from '@/utils'
-import {
-  getDelayTestableNodeNames,
-  isDelayTestableNode,
-  resolveProxyChain,
-} from '@/views/HomeView/nodeController'
+import { isDelayTestableNode, resolveProxyChain } from '@/views/HomeView/nodeController'
 import { nodeLatencyScheduler } from '@/views/HomeView/nodeLatencyScheduler'
 
 import NodeCard from '@/components/_common/NodeCard.vue'
@@ -28,14 +24,20 @@ import type {
   LatencyFailureResult,
 } from '@/views/HomeView/nodeLatencyScheduler'
 
+import { latencyTargets, type TestScope } from '../latencyTargets'
+import { useNodeHealth } from '../nodeHealth'
 import { useNodeFavorites } from '../useNodeFavorites'
+import HealthSummary from './HealthSummary.vue'
+import LatencyScope from './LatencyScope.vue'
 
 const search = ref('')
-const groupTasks = ref<Record<string, { completed: number; total: number; cancel: () => void }>>({})
+const groupTasks = ref<
+  Record<string, { scope: TestScope; completed: number; total: number; cancel: () => void }>
+>({})
 const expandedSet = ref<Set<string>>(new Set())
 const loadingSet = ref<Set<string>>(new Set())
 const resultCache = new Map<string, { result?: LatencyResult; owners: Set<symbol> }>()
-const handles = new Set<LatencyTaskHandle>()
+const handles = new Map<LatencyTaskHandle, { names: string[]; group?: string; owner: symbol }>()
 const phases = ref(new Map<string, LatencyNodePhase>())
 const errors = ref(new Map<string, LatencyFailureResult>())
 let refreshQueue = Promise.resolve()
@@ -62,6 +64,41 @@ const extractViaFromRuntimeName = (
   return candidate && proxies[candidate] ? candidate : undefined
 }
 
+const health = useNodeHealth(
+  kernelApiStore,
+  () => appSettings.app.kernel.testUrl || DefaultTestURL,
+  (changed) => {
+    for (const [handle, { names, group, owner }] of handles) {
+      if (changed && !names.some((name) => changed.has(name))) continue
+      handles.delete(handle)
+      handle.cancel()
+      releaseLoading(group ? [group, ...names] : names, owner)
+      if (group) delete groupTasks.value[group]
+    }
+    if (changed) {
+      for (const name of changed) {
+        errors.value.delete(name)
+        phases.value.delete(name)
+        resultCache.delete(name)
+      }
+    } else {
+      errors.value.clear()
+      resultCache.clear()
+      groupTasks.value = {}
+      loadingSet.value.clear()
+      phases.value.clear()
+    }
+  },
+)
+const getTargets = (group: string, scope: TestScope, visible: string[]) =>
+  latencyTargets(
+    scope,
+    kernelApiStore.proxies[group]?.all || [],
+    visible,
+    kernelApiStore.proxies,
+    loadingSet.value,
+    health.failed,
+  ).names
 const groups = computed(() => {
   const { proxies } = kernelApiStore
   const profileOutbounds = profilesStore.currentProfile?.outbounds || []
@@ -128,6 +165,8 @@ const groups = computed(() => {
         ...group,
         all,
         chains,
+        visible: all.map((p) => p.name),
+        health: health.summarize(group.all || [], [], loadingSet.value),
         icon: iconMapping[group.name],
         preProxyTag,
         isPreProxyGroup,
@@ -188,8 +227,9 @@ const retainLoading = (names: string[], owner: symbol) =>
 const releaseLoading = (names: string[], owner: symbol) =>
   names.forEach((name) => {
     const cached = resultCache.get(name)
+    if (!cached?.owners.has(owner)) return
     phases.value.delete(name)
-    cached?.owners.delete(owner)
+    cached.owners.delete(owner)
     if (!cached?.owners.size && !pendingRefreshes) {
       resultCache.delete(name)
       loadingSet.value.delete(name)
@@ -201,7 +241,9 @@ const releaseLoading = (names: string[], owner: symbol) =>
 const applyResult = (result: LatencyResult, owner?: symbol) => {
   if (disposed) return
   const cached = resultCache.get(result.name)
-  if (owner && cached?.owners.has(owner)) {
+  if (owner && !cached?.owners.has(owner)) return
+  if (owner && cached) {
+    health.record(result)
     cached.result = result
     if (result.ok) errors.value.delete(result.name)
     else errors.value.set(result.name, result)
@@ -256,31 +298,35 @@ const finishTask = async (handle: LatencyTaskHandle, owned: string[], owner: sym
 
 const isFiltered = (group: string) => filterKeywordsMap.value[group]
 
-const handleGroupDelay = (group: string) => {
+const handleGroupDelay = (group: string, scope: TestScope = 'group', visible: string[] = []) => {
   const _group = kernelApiStore.proxies[group]
   if (_group) {
     if (isLoading(group)) return
-    const names = getDelayTestableNodeNames(_group, kernelApiStore.proxies).filter(
-      (name) => !isLoading(name),
-    )
+    const names = getTargets(group, scope, visible)
     if (!names.length) return
     const owned = [group, ...names]
     const owner = Symbol(group)
     retainLoading(owned, owner)
-    groupTasks.value[group] = { completed: 0, total: names.length, cancel: () => handle.cancel() }
+    groupTasks.value[group] = {
+      scope,
+      completed: 0,
+      total: names.length,
+      cancel: () => handle.cancel(),
+    }
+    const currentTask = groupTasks.value[group]
     const handle = nodeLatencyScheduler.submit({
       ...taskOptions(names),
       onState: (name, phase) => {
-        if (!disposed) phases.value.set(name, phase)
+        if (!disposed && resultCache.get(name)?.owners.has(owner)) phases.value.set(name, phase)
       },
       onResult: (result) => {
-        if (disposed) return
+        if (disposed || !resultCache.get(group)?.owners.has(owner)) return
         applyResult(result, owner)
         const task = groupTasks.value[group]
         if (task) task.completed++
       },
     })
-    handles.add(handle)
+    handles.set(handle, { names, group, owner })
     void finishTask(handle, owned, owner)
       .then((summary) => {
         if (disposed || summary.cancelled) return
@@ -297,7 +343,7 @@ const handleGroupDelay = (group: string) => {
         if (!disposed) console.error(error)
       })
       .finally(() => {
-        delete groupTasks.value[group]
+        if (currentTask === groupTasks.value[group]) delete groupTasks.value[group]
       })
   }
 }
@@ -314,10 +360,10 @@ const handleProxyDelay = (proxy: string) => {
   const handle = nodeLatencyScheduler.submit({
     ...taskOptions([proxy]),
     onState: (name, phase) => {
-      if (!disposed) phases.value.set(name, phase)
+      if (!disposed && resultCache.get(name)?.owners.has(owner)) phases.value.set(name, phase)
     },
     onResult: (result) => {
-      if (disposed) return
+      if (disposed || !resultCache.get(proxy)?.owners.has(owner)) return
       applyResult(result, owner)
       if (!result.ok) {
         const reason =
@@ -326,7 +372,7 @@ const handleProxyDelay = (proxy: string) => {
       }
     },
   })
-  handles.add(handle)
+  handles.set(handle, { names: [proxy], owner })
   void finishTask(handle, [proxy], owner)
 }
 
@@ -370,7 +416,7 @@ onActivated(() => {
 
 onScopeDispose(() => {
   disposed = true
-  handles.forEach((handle) => handle.cancel())
+  handles.forEach((_, handle) => handle.cancel())
   handles.clear()
 })
 </script>
@@ -442,6 +488,7 @@ onScopeDispose(() => {
         <span class="font-bold text-16">{{ group.name }}</span>
         <Tag size="small" color="blue">{{ group.type }}</Tag>
         <Tag size="small" color="default">{{ group.all.length }}</Tag>
+        <HealthSummary :health="group.health" />
         <Tag v-if="group.isPreProxyGroup" size="small" color="cyan">
           {{ t('profileSimple.preProxyGroupTag') }}
         </Tag>
@@ -463,18 +510,26 @@ onScopeDispose(() => {
           </Button>
         </template>
       </div>
-      <div class="ml-auto flex items-center gap-4" @click.stop>
+      <div class="ml-auto flex flex-wrap items-center gap-4 max-w-full" @click.stop>
         <Button
           v-if="groupTasks[group.name]"
           :data-test="'cancel-' + group.name"
           size="small"
           @click="groupTasks[group.name]!.cancel()"
         >
+          {{ t('home.nodes.' + groupTasks[group.name]!.scope) }} ·
           {{ groupTasks[group.name]!.completed }}/{{ groupTasks[group.name]!.total }} ·
           {{ t('common.cancel') }}
         </Button>
+        <LatencyScope
+          v-else
+          :visible="getTargets(group.name, 'visible', group.visible).length"
+          :failed="getTargets(group.name, 'failed', group.visible).length"
+          @run="handleGroupDelay(group.name, $event, group.visible)"
+        />
         <Input
           v-model="filterKeywordsMap[group.name]"
+          auto-size
           :placeholder="t('common.keywords')"
           editable
           clearable
@@ -501,12 +556,15 @@ onScopeDispose(() => {
           icon="speedTest"
           type="text"
           size="small"
+          :disabled="!getTargets(group.name, 'group', []).length"
           @click="handleGroupDelay(group.name)"
         />
         <Button
           type="text"
           size="small"
-          :aria-label="t(isExpanded(group.name) ? 'home.overview.collapseAll' : 'home.overview.expandAll')"
+          :aria-label="
+            t(isExpanded(group.name) ? 'home.overview.collapseAll' : 'home.overview.expandAll')
+          "
           :aria-expanded="isExpanded(group.name)"
           @click="toggleExpanded(group.name)"
         >

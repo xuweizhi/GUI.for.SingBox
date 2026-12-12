@@ -558,6 +558,10 @@ const handleRequest = async (message) => {
         message.params?.plugins || [],
         message.params?.pluginSettings || {},
       )
+    case 'configuration.generate': {
+      const { generateForWorker } = await import('./generation.mjs')
+      return generateForWorker(message.params)
+    }
     case 'subscription.applyPlugins':
       return applySubscriptionPlugins(
         message.params || {},

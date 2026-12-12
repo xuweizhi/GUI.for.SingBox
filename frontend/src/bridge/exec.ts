@@ -3,6 +3,9 @@ import { EventsOn, EventsOff } from '@/bridge/browser/runtime/runtime'
 
 import { sampleID } from '@/utils'
 
+export const CoreApplySnapshot = Bridge.CoreApplySnapshot
+export const ApplyCoreCandidate = Bridge.ApplyCoreCandidate
+
 interface ExecOptions {
   PidFile?: string
   LogFile?: string

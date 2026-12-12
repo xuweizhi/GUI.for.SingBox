@@ -3,12 +3,14 @@ import { computed, ref, watch, watchEffect } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { delayColor } from '@/utils/nodeDelay'
+import LatencyScope from '@/views/HomeView/components/LatencyScope.vue'
 
 import NodeCard from '@/components/_common/NodeCard.vue'
 
 import type { NodeController } from '@/views/HomeView/useNodeController'
 
 import type { RuntimeNodeDetails } from '../runtimeNodeDetails'
+import ExitProbe from './ExitProbe.vue'
 
 const props = defineProps<{
   controller: NodeController
@@ -56,6 +58,7 @@ const filteredNodes = computed(() => {
   )
 })
 
+const visibleNames = computed(() => filteredNodes.value.map((n) => n.name))
 const switchNode = async (name: string) => {
   const result = await props.controller.switchNode(name)
   operationError.value = result.ok ? '' : result.error
@@ -96,6 +99,7 @@ watchEffect(() => {
         icon="speedTest"
         size="small"
         type="primary"
+        :disabled="controller.targets?.('group').length === 0"
         @click="controller.testGroup()"
       >
         {{ t('netCheck.node.testGroup') }}
@@ -106,8 +110,15 @@ watchEffect(() => {
         size="small"
         @click="controller.cancelGroupTest()"
       >
-        {{ t('common.cancel') }}
+        {{ t('common.cancel') }} ·
+        {{ t('home.nodes.' + (controller.batch.value.scope || 'group')) }}
       </Button>
+      <LatencyScope
+        v-if="coreReady && !controller.batch.value.running && controller.targets"
+        :visible="controller.targets('visible', visibleNames).length"
+        :failed="controller.targets('failed', visibleNames).length"
+        @run="controller.testBatch($event, visibleNames)"
+      />
     </template>
 
     <div v-if="!coreReady" class="py-8 text-13 text-muted">
@@ -228,23 +239,17 @@ watchEffect(() => {
         />
       </div>
 
+      <ExitProbe
+        :names="visibleNames"
+        :selected="controller.selectedGroup.value?.now"
+        :group="controller.selectedGroupName.value"
+      />
       <div v-if="operationError" class="mb-8 text-12 text-danger" role="alert">
         {{ renderText(operationError) }}
       </div>
-      <div
-        v-if="filteredNodes.length === 0"
-        class="flex flex-col items-center gap-8 py-12"
-      >
-        <Empty
-          :description="
-            nodeFilter.trim() ? t('home.nodes.noFilterMatches') : undefined
-          "
-        />
-        <Button
-          v-if="nodeFilter.trim()"
-          size="small"
-          @click="nodeFilter = ''"
-        >
+      <div v-if="filteredNodes.length === 0" class="flex flex-col items-center gap-8 py-12">
+        <Empty :description="nodeFilter.trim() ? t('home.nodes.noFilterMatches') : undefined" />
+        <Button v-if="nodeFilter.trim()" size="small" @click="nodeFilter = ''">
           {{ t('workspace.clearFilters') }}
         </Button>
       </div>

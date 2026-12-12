@@ -15,6 +15,7 @@ import i18n from '@/lang'
 import { generateSecureKey, sampleID } from '@/utils'
 
 import { DefaultTestURL } from './app'
+import { defaultProfileScript } from './defaultProfileScript'
 import { SystemDnsResolverTag } from './kernel'
 import { DefaultOutboundIds } from './outbound'
 
@@ -773,5 +774,5 @@ export const DefaultMixin = (): App.Profile['mixin'] => {
 }
 
 export const DefaultScript = (): App.Profile['script'] => {
-  return { code: `const onGenerate = async (config) => {\n  return config\n}` }
+  return { code: defaultProfileScript }
 }

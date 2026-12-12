@@ -1,9 +1,13 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 
 const mocks = vi.hoisted(() => ({
+  autoStart: false,
+  autoRestart: false,
   handlers: new Map<string, (value: any) => void>(),
   groups: [] as App.NodeGroup[],
+  apply: vi.fn(),
   check: vi.fn(),
   start: vi.fn(),
   probe: vi.fn(),
@@ -29,6 +33,8 @@ vi.mock('@/api/kernel', () => ({
   probeApiAvailability: mocks.probe,
 }))
 vi.mock('@/bridge', () => ({
+  CoreApplySnapshot: vi.fn().mockResolvedValue({ pid: 123 }),
+  ApplyCoreCandidate: mocks.apply,
   ReadCoreLog: vi.fn().mockResolvedValue(''),
   StopOwnedCore: vi.fn().mockResolvedValue(undefined),
   Exec: mocks.check,
@@ -43,7 +49,13 @@ vi.mock('@/bridge', () => ({
 }))
 vi.mock('@/constant/profile', () => ({ DefaultInboundMixed: vi.fn() }))
 vi.mock('@/stores', () => ({
-  useAppSettingsStore: () => ({ app: { kernel: { profile: 'profile', branch: 'Main' } } }),
+  useAppSettingsStore: () => ({
+    app: {
+      autoRestartKernel: mocks.autoRestart,
+      autoStartKernel: mocks.autoStart,
+      kernel: { profile: 'profile', branch: 'Main' },
+    },
+  }),
   useProfilesStore: () => ({ currentProfile: mocks.profile, getProfileById: () => mocks.profile }),
   useNodeGroupsStore: () => ({ nodeGroups: mocks.groups }),
   useSubscribesStore: () => ({ subscribes: [] }),
@@ -75,8 +87,8 @@ vi.mock('@/utils', () => ({
   replaceFileWithRollback: mocks.replace,
 }))
 
-import { getConfigs } from '@/api/kernel'
-import { FindOwnedCore, StopOwnedCore, ReadFile } from '@/bridge'
+import { getConfigs, initWebsocket } from '@/api/kernel'
+import { CoreApplySnapshot, FileExists, FindOwnedCore, StopOwnedCore, ReadFile } from '@/bridge'
 import { CoreConfigStagedFilePath } from '@/constant/kernel'
 import { useKernelApiStore } from '@/stores/kernelApi'
 import { sleep } from '@/utils'
@@ -85,6 +97,8 @@ import { makeNodeCatalog, subscriptionNodeKey } from '@/utils/nodePreferences'
 describe('kernel staged configuration integration', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.autoStart = false
+    mocks.autoRestart = false
     mocks.handlers.clear()
     mocks.groups.splice(0)
     vi.mocked(getConfigs)
@@ -127,9 +141,120 @@ describe('kernel staged configuration integration', () => {
     mocks.beforeStart.mockImplementation(async (config: unknown) => config)
     mocks.probe.mockResolvedValue(false)
     mocks.check.mockResolvedValue(undefined)
+    mocks.apply.mockResolvedValue({ state: 'applied', pid: 234 })
     mocks.start.mockResolvedValue(123)
     mocks.replace.mockResolvedValue(undefined)
     mocks.remove.mockResolvedValue(undefined)
+  })
+
+  it('review: a profile edit still restarts after a no-op save-only task', async () => {
+    mocks.autoRestart = true
+    const store = useKernelApiStore()
+    store.running = true
+    store.pid = 123
+    await store.syncSubscriptionApplication({ batch: 'a', state: 'pending', reason: 'saveOnly' })
+    await nextTick()
+    mocks.handlers.get('profileChange')!({ id: 'profile' })
+    await nextTick()
+    expect(CoreApplySnapshot).toHaveBeenCalled()
+  })
+
+  it('keeps relevant save-only changes pending without restarting', async () => {
+    mocks.autoRestart = true
+    mocks.profile.outbounds = [{ outbounds: [{ type: 'Subscription', id: 's' }] }] as App.Outbound[]
+    const store = useKernelApiStore()
+    store.running = true
+    const status = { batch: 'b', state: 'pending', reason: 'saveOnly' } as const
+    await store.syncSubscriptionApplication(status, ['other'])
+    expect(store.needRestart).toBe(false)
+    await store.syncSubscriptionApplication(status, ['s'])
+    await nextTick()
+    expect(store.needRestart).toBe(true)
+    expect(CoreApplySnapshot).not.toHaveBeenCalled()
+  })
+
+  it('review: bootstrap respects paused recovery', async () => {
+    mocks.autoStart = true
+    const store = useKernelApiStore()
+    vi.mocked(FindOwnedCore).mockResolvedValueOnce(0)
+    vi.mocked(FileExists).mockImplementation(async (name) => name.includes('pending.json'))
+    vi.mocked(ReadFile).mockImplementation(async (name) =>
+      name.includes('pending.json') ? '{"Phase":"restoring"}' : '{}',
+    )
+    mocks.probe.mockResolvedValueOnce(false).mockResolvedValue(true)
+    try {
+      await store.initCoreState()
+      expect(mocks.start).not.toHaveBeenCalled()
+    } finally {
+      vi.mocked(FileExists).mockReset()
+      vi.mocked(ReadFile).mockResolvedValue('{}')
+    }
+  })
+
+  it('confirms a WebSocket disconnect against the attached process', async () => {
+    const store = useKernelApiStore()
+    await store.initCoreState()
+    const disconnect = vi.mocked(initWebsocket).mock.calls.at(-1)![0]!
+    vi.mocked(FindOwnedCore).mockRejectedValueOnce(new Error('switch in progress'))
+    disconnect()
+    await nextTick()
+    expect(store.running).toBe(true)
+    vi.mocked(FindOwnedCore).mockResolvedValueOnce(0)
+    disconnect()
+    await vi.waitFor(() => expect(store.running).toBe(false))
+    expect(store.pid).toBe(-1)
+  })
+
+  it('review: reconcile a core that exited after a successful apply', async () => {
+    const store = useKernelApiStore()
+    store.running = true
+    store.pid = 123
+    mocks.generate.mockImplementationOnce(async (_p, fn) => {
+      await fn({})
+      return makeNodeCatalog('{}', 'profile', new Map())
+    })
+    await store.restartCore()
+    expect(store.pid).toBe(234)
+    vi.mocked(CoreApplySnapshot).mockRejectedValueOnce(
+      new Error('managed core does not match launch settings'),
+    )
+    vi.mocked(FindOwnedCore).mockResolvedValue(0)
+    try {
+      await store.restartCore().catch(() => undefined)
+      expect(store.running).toBe(false)
+    } finally {
+      vi.mocked(FindOwnedCore).mockResolvedValue(123)
+    }
+  })
+
+  it.each([
+    ['Rule', 'rule'],
+    ['Global', 'global'],
+    ['DIRECT', 'direct'],
+    ['rule', 'rule'],
+    ['CustomMode', 'CustomMode'],
+  ])('reads core mode %s as %s', async (mode, expected) => {
+    const store = useKernelApiStore()
+    vi.mocked(getConfigs).mockResolvedValueOnce({ ...store.config, mode })
+    await store.refreshConfig()
+    expect(store.config.mode).toBe(expected)
+  })
+
+  it('reads active detours from installed outbounds and endpoints', async () => {
+    vi.mocked(ReadFile).mockResolvedValueOnce(
+      JSON.stringify({
+        outbounds: [{ tag: 'leaf', detour: 'first' }, { tag: 'direct' }],
+        endpoints: [{ tag: 'wg', detour: 'leaf' }],
+      }),
+    )
+    const store = useKernelApiStore()
+    await store.refreshConfig()
+    expect([...store.nodeDetours]).toEqual([
+      ['leaf', 'first'],
+      ['wg', 'leaf'],
+    ])
+    store.detachCore()
+    expect(store.nodeDetours.size).toBe(0)
   })
 
   it('reconnects to an existing core using the generated identity catalog even after subscription changes', async () => {
@@ -139,7 +264,9 @@ describe('kernel staged configuration integration', () => {
     const store = useKernelApiStore()
     await store.refreshConfig()
     expect(store.getNodePreferenceKey('old-name')).toBe(key)
-    expect(store.getNodePreferenceKey('native')).toBe(JSON.stringify(['tag', 'installed-profile', 'native']))
+    expect(store.getNodePreferenceKey('native')).toBe(
+      JSON.stringify(['tag', 'installed-profile', 'native']),
+    )
   })
 
   it('annotates the final plugin configuration while keeping the active config untouched on check failure', async () => {
@@ -158,8 +285,53 @@ describe('kernel staged configuration integration', () => {
     )
     expect(mocks.replace).not.toHaveBeenCalled()
     expect(mocks.start).not.toHaveBeenCalled()
-    expect(mocks.remove).toHaveBeenLastCalledWith(CoreConfigStagedFilePath)
+    expect(mocks.remove).toHaveBeenLastCalledWith(expect.stringContaining(CoreConfigStagedFilePath))
     expect(store.starting).toBe(false)
+  })
+
+  it('keeps the existing service running on preflight failure or stale input', async () => {
+    const store = useKernelApiStore()
+    store.running = true
+    store.pid = 123
+    mocks.check.mockRejectedValueOnce('bad config')
+    await expect(store.restartCore()).rejects.toBeDefined()
+    mocks.check.mockImplementationOnce(async () => {
+      mocks.profile.name = 'changed'
+    })
+    await expect(store.restartCore()).rejects.toThrow('Configuration changed')
+    expect(StopOwnedCore).not.toHaveBeenCalled()
+    expect(mocks.replace).not.toHaveBeenCalled()
+    expect(store.running).toBe(true)
+    expect(store.restarting).toBe(false)
+  })
+  it('validates and generates once before stopping the old core', async () => {
+    const store = useKernelApiStore()
+    store.running = true
+    store.pid = 123
+    mocks.probe.mockResolvedValueOnce(false).mockResolvedValue(true)
+    mocks.generate.mockImplementationOnce(async (_p, fn) => {
+      await fn({})
+      return makeNodeCatalog('{}', 'profile', new Map())
+    })
+    await store.restartCore()
+    expect(mocks.check).toHaveBeenCalledBefore(mocks.apply)
+    expect(StopOwnedCore).not.toHaveBeenCalled()
+    expect(store.pid).toBe(234)
+    expect(mocks.generate).toHaveBeenCalledOnce()
+    expect(mocks.beforeStart).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a failed revision pending after the server restored the prior core', async () => {
+    const store = useKernelApiStore()
+    store.running = true
+    store.pid = 123
+    mocks.generate.mockResolvedValueOnce(makeNodeCatalog('{}', 'profile', new Map()))
+    mocks.apply.mockResolvedValueOnce({ state: 'restored', pid: 345 })
+    await expect(store.restartCore()).rejects.toThrow('restored')
+    expect(store.pid).toBe(345)
+    expect(store.running).toBe(true)
+    expect(store.needRestart).toBe(true)
+    expect(mocks.apply).toHaveBeenCalledOnce()
   })
 
   it.each([true, false])(

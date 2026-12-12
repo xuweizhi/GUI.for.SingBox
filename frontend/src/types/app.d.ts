@@ -280,13 +280,28 @@ declare global {
       lastTime: number
     }
 
+    interface SubscriptionDiff {
+      version: string
+      added: string[]
+      removed: string[]
+      renamed: string[]
+      changed: string[]
+      alsoRenamed: string[]
+      dns: boolean
+      reordered: boolean
+    }
     interface Subscription {
+      lastDiff?: SubscriptionDiff
+      updatePolicy?: 'inherit' | 'save' | 'apply' | 'apply-test'
       id: string
       name: string
       upload: number
       download: number
       total: number
       expire: number
+      announcement?: string
+      announcementAt?: number
+      usageSnapshotFields?: string[]
       usageFields?: string[]
       usageUpdatedAt?: number
       updateTime: number
@@ -391,6 +406,8 @@ declare global {
       icon: string
       mode: NodeGroupMode
       members: NodeGroupMember[]
+      pinned_members?: NodeGroupMember[]
+      excluded_members?: NodeGroupMember[]
       source_scope: NodeGroupSourceScope
       subscription_ids: string[]
       match_field?: NodeGroupMatchField
@@ -509,6 +526,8 @@ declare global {
       // action = resolve
       strategy: Strategy
       server: string
+      // GUI-only association for a domain routing rule, independent of resolve.server.
+      service_dns_server_id?: string
       // Optional GUI marker identifying managed system/template rules for simplified view folding.
       managed_key?: ManagedRuleKey
     }

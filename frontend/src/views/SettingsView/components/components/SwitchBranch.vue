@@ -40,7 +40,7 @@ const handleUseBranch = async (branch: Branch) => {
     if (!wasRunning) return
 
     try {
-      await kernelApiStore.restartCore()
+      await kernelApiStore.restartCore(undefined, false, true)
     } catch (error: any) {
       appSettings.app.kernel.branch = previous
       message.error(error)

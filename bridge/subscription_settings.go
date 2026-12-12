@@ -16,6 +16,8 @@ type subscriptionSettingChange struct {
 
 func subscriptionSettingMissingDefault(field string) (any, bool) {
 	switch field {
+	case "updatePolicy":
+		return "inherit", true
 	case "preferOutboundDns":
 		return false, true
 	case "outboundDns":
@@ -30,6 +32,12 @@ func updateSubscriptionSettings(id string, changes map[string]subscriptionSettin
 	values := make(map[string]any, len(changes))
 	for field, change := range changes {
 		switch field {
+		case "updatePolicy":
+			switch change.After {
+			case "inherit", "save", "apply", "apply-test":
+			default:
+				return fmt.Errorf("invalid subscription update policy")
+			}
 		case "type", "name", "url", "path", "decryptPassword", "preferOutboundDns", "outboundDns",
 			"include", "exclude", "includeProtocol", "excludeProtocol", "proxyPrefix", "website",
 			"inSecure", "requestTimeout", "requestMethod", "requestProxyMode", "customProxy", "header":

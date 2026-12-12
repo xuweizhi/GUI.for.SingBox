@@ -2,7 +2,10 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { parse } from 'yaml'
 
-import { RefreshSubscriptionUsage, UpdateSubscriptionSettings } from '@/bridge/browser/go/bridge/App'
+import {
+  RefreshSubscriptionUsage,
+  UpdateSubscriptionSettings,
+} from '@/bridge/browser/go/bridge/App'
 
 import { ReadFile, RemoveFile, WriteFile, Requests, GetSystemProxy } from '@/bridge'
 import { DefaultSubscribeScript, SubscribesFilePath, NodeGroupsFilePath } from '@/constant/app'
@@ -42,12 +45,14 @@ import {
   withConfigMutation,
   parseResourceList,
 } from '@/utils/configPersistence'
+import { readAnnouncement } from '@/utils/subscriptionAlerts'
 import {
   extractSubscriptionConfig,
   validateSubscriptionEntries,
   prefixSubscriptionReferences,
   processedSubscriptionPath,
 } from '@/utils/subscriptionConfig'
+import { changedSubscriptionIds, diffSubscription } from '@/utils/subscriptionDiff'
 
 import type { ConfigFileWrite } from '@/utils/fileTransaction'
 
@@ -85,11 +90,10 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     withConfigMutation(async () => {
       const parsed = parseResourceList<App.Subscription>(await ReadFile(SubscribesFilePath))
       if (!Array.isArray(parsed)) throw new Error('Subscriptions file must contain an array')
-      const ids = [
-        ...new Set([...subscribes.value, ...parsed].map((subscription) => subscription.id)),
-      ]
+      const ids = changedSubscriptionIds(subscribes.value, parsed)
       subscribes.value = parsed
       if (options.emitChanges) eventBus.emit('subscriptionsChange', { ids })
+      return ids
     })
 
   const resolveSubscribeRequestProxy = async (
@@ -197,11 +201,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       return { added, removed }
     })
 
-  const addSubscribe = (
-    s: App.Subscription,
-    attachToCurrentProfile = true,
-    nodeContent?: string,
-  ) =>
+  const addSubscribe = (s: App.Subscription, attachToCurrentProfile = true, nodeContent?: string) =>
     withConfigMutation(async () => {
       const profilesStore = useProfilesStore()
       const profiles = deepClone(profilesStore.profiles)
@@ -252,14 +252,22 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       const groupChanges: string[] = []
       const groups = groupsStore.nodeGroups.map((group) => {
         const members = group.members.filter((member) => member.subscription_id !== id)
+        const pinned_members = group.pinned_members?.filter(
+          (member) => member.subscription_id !== id,
+        )
+        const excluded_members = group.excluded_members?.filter(
+          (member) => member.subscription_id !== id,
+        )
         const subscription_ids = group.subscription_ids.filter((value) => value !== id)
         if (
+          pinned_members?.length === group.pinned_members?.length &&
+          excluded_members?.length === group.excluded_members?.length &&
           members.length === group.members.length &&
           subscription_ids.length === group.subscription_ids.length
         )
           return group
         groupChanges.push(group.id)
-        return { ...group, members, subscription_ids }
+        return { ...group, members, subscription_ids, pinned_members, excluded_members }
       })
       if (changed.size || groupChanges.length)
         await profilesStore.writeProfiles(profiles, [
@@ -291,7 +299,8 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       for (const [key, change] of Object.entries(changes)) {
         Object.assign(current, { [key]: change.after })
       }
-      eventBus.emit('subscriptionChange', { id: original.id })
+      if (Object.keys(changes).some((key) => key !== 'updatePolicy'))
+        eventBus.emit('subscriptionChange', { id: original.id })
     })
 
   const editSubscribe = (
@@ -302,6 +311,26 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     withConfigMutation(async () => {
       const idx = subscribes.value.findIndex((v) => v.id === id)
       if (idx === -1) throw new Error(`${id} Not Found`)
+      const previous = subscribes.value[idx]!
+      if (nodeChanges) {
+        const before = previous.proxies.length
+          ? extractSubscriptionConfig(JSON.parse(await ReadFile(previous.path))).outbounds
+          : []
+        const after = extractSubscriptionConfig(JSON.parse(nodeChanges.content)).outbounds
+        s = {
+          ...s,
+          lastDiff: diffSubscription(
+            previous.proxies,
+            before,
+            s.proxies,
+            after,
+            previous.importedDns,
+            s.importedDns,
+            previous.lastDiff?.version,
+            sampleID(),
+          ),
+        }
+      }
       const next = subscribes.value.map((value, index) => (index === idx ? s : value))
       const content = serialize(next)
       if (nodeChanges) {
@@ -333,7 +362,8 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         await WriteFile(SubscribesFilePath, content)
       }
       subscribes.value.splice(idx, 1, s)
-      eventBus.emit('subscriptionChange', { id })
+      if (!nodeChanges || changedSubscriptionIds([previous], [s]).length)
+        eventBus.emit('subscriptionChange', { id })
     })
 
   const _doUpdateSub = async (s: App.Subscription, options: Partial<App.Subscription> = {}) => {
@@ -341,6 +371,8 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     const expected = serialize([s])
     const originalPath = s.path
     const previousMetadata = deepClone(s.proxies)
+    const previousDns = deepClone(s.importedDns ?? null)
+    const previousVersion = s.lastDiff?.version
     const previousBody = await ignoredError(ReadFile, s.path)
     let previousOutbounds: Recordable[] = []
     if (previousBody) {
@@ -387,10 +419,16 @@ export const useSubscribesStore = defineStore('subscribes', () => {
           getHeaderValue(s.header.response, 'Subscription-Userinfo') ??
           getHeaderValue(h, 'Subscription-Userinfo'),
       )
+      const announcement = readAnnouncement(options.header?.response ?? {}, s.header.response, h)
+      if (announcement !== undefined) {
+        s.announcement = announcement
+        s.announcementAt = Date.now()
+      }
       const fields = Object.keys(usage)
       if (fields.length) {
         Object.assign(s, usage)
         s.usageFields = [...new Set([...(s.usageFields ?? []), ...fields])]
+        s.usageSnapshotFields = fields
         s.usageUpdatedAt = Date.now()
       }
       body = b
@@ -493,6 +531,16 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     )
 
     const nodes = omitArray(_proxies, ['__id__', '__tmp__id__'])
+    s.lastDiff = diffSubscription(
+      previousMetadata,
+      previousOutbounds,
+      s.proxies,
+      nodes,
+      previousDns,
+      s.importedDns,
+      previousVersion,
+      sampleID(),
+    )
     if (s.type === 'File' && s.url === s.path) {
       // Keep the editable source in place. Materialize transformed nodes separately.
       let original: unknown
@@ -556,8 +604,9 @@ export const useSubscribesStore = defineStore('subscribes', () => {
           ...prepared.cache,
           { path: SubscribesFilePath, content: serialize(next) },
         ])
+        const changed = changedSubscriptionIds([current], [prepared.subscription]).length > 0
         Object.assign(current, prepared.subscription)
-        eventBus.emit('subscriptionChange', { id })
+        if (changed) eventBus.emit('subscriptionChange', { id })
       })
     } catch (error: any) {
       throw `Failed to update subscription [${s.name}]. Reason: ${error.message || error}`
@@ -598,11 +647,12 @@ export const useSubscribesStore = defineStore('subscribes', () => {
           ...[...prepared.values()].flatMap((value) => value.cache),
           { path: SubscribesFilePath, content: serialize(next) },
         ])
+        const changed = changedSubscriptionIds(subscribes.value, next)
         subscribes.value.forEach((s) => {
           const updated = prepared.get(s.id)
           if (updated) Object.assign(s, updated.subscription, { updating: false })
         })
-        eventBus.emit('subscriptionsChange', { ids: [...prepared.keys()] })
+        eventBus.emit('subscriptionsChange', { ids: changed })
       })
     const output = result.flatMap((v) => (v.ok && v.value) || [])
     if (options.throwOnFailure) {

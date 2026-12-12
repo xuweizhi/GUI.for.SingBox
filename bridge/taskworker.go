@@ -36,6 +36,8 @@ const (
 	rulesetsFilePath                 = "data/rulesets.yaml"
 	scheduledTaskWorkerScriptSrc     = "taskworker/worker.mjs"
 	scheduledTaskWorkerScriptDst     = "data/.cache/taskworker/worker.mjs"
+	scheduledTaskWorkerGenerationSrc = "frontend/dist/taskworker/generation.mjs"
+	scheduledTaskWorkerGenerationDst = "data/.cache/taskworker/generation.mjs"
 	scheduledTaskWorkerYamlSrc       = "frontend/dist/taskworker/yaml.mjs"
 	scheduledTaskWorkerYamlDst       = "data/.cache/taskworker/yaml.mjs"
 	scheduledTaskWorkerProxyUtilsSrc = "frontend/src/vendor/proxy-utils.esm.mjs"
@@ -98,38 +100,43 @@ type subscriptionProxyConfig struct {
 }
 
 type subscriptionConfig struct {
-	PreferOutboundDns bool                      `json:"preferOutboundDns" yaml:"preferOutboundDns"`
-	OutboundDns       []string                  `json:"outboundDns" yaml:"outboundDns"`
-	ImportedDns       *subscriptionDNSConfig    `json:"importedDns,omitempty" yaml:"importedDns,omitempty"`
-	Extra             map[string]any            `json:"-" yaml:",inline"`
-	ID                string                    `json:"id" yaml:"id"`
-	Name              string                    `json:"name" yaml:"name"`
-	Upload            int64                     `json:"upload" yaml:"upload"`
-	Download          int64                     `json:"download" yaml:"download"`
-	Total             int64                     `json:"total" yaml:"total"`
-	Expire            int64                     `json:"expire" yaml:"expire"`
-	UsageFields       []string                  `json:"usageFields,omitempty" yaml:"usageFields,omitempty"`
-	UsageUpdatedAt    int64                     `json:"usageUpdatedAt,omitempty" yaml:"usageUpdatedAt,omitempty"`
-	UpdateTime        int64                     `json:"updateTime" yaml:"updateTime"`
-	Type              string                    `json:"type" yaml:"type"`
-	URL               string                    `json:"url" yaml:"url"`
-	Website           string                    `json:"website" yaml:"website"`
-	DecryptPassword   string                    `json:"decryptPassword" yaml:"decryptPassword"`
-	Path              string                    `json:"path" yaml:"path"`
-	Include           string                    `json:"include" yaml:"include"`
-	Exclude           string                    `json:"exclude" yaml:"exclude"`
-	IncludeProtocol   string                    `json:"includeProtocol" yaml:"includeProtocol"`
-	ExcludeProtocol   string                    `json:"excludeProtocol" yaml:"excludeProtocol"`
-	ProxyPrefix       string                    `json:"proxyPrefix" yaml:"proxyPrefix"`
-	RequestProxyMode  string                    `json:"requestProxyMode" yaml:"requestProxyMode"`
-	CustomProxy       string                    `json:"customProxy" yaml:"customProxy"`
-	Disabled          bool                      `json:"disabled" yaml:"disabled"`
-	InSecure          bool                      `json:"inSecure" yaml:"inSecure"`
-	Proxies           []subscriptionProxyConfig `json:"proxies" yaml:"proxies"`
-	RequestMethod     string                    `json:"requestMethod" yaml:"requestMethod"`
-	RequestTimeout    int                       `json:"requestTimeout" yaml:"requestTimeout"`
-	Header            subscriptionHeaderConfig  `json:"header" yaml:"header"`
-	Script            string                    `json:"script" yaml:"script"`
+	UpdatePolicy        string                    `json:"updatePolicy,omitempty" yaml:"updatePolicy,omitempty"`
+	LastDiff            *subscriptionDiff         `json:"lastDiff,omitempty" yaml:"lastDiff,omitempty"`
+	PreferOutboundDns   bool                      `json:"preferOutboundDns" yaml:"preferOutboundDns"`
+	OutboundDns         []string                  `json:"outboundDns" yaml:"outboundDns"`
+	ImportedDns         *subscriptionDNSConfig    `json:"importedDns,omitempty" yaml:"importedDns,omitempty"`
+	Extra               map[string]any            `json:"-" yaml:",inline"`
+	ID                  string                    `json:"id" yaml:"id"`
+	Name                string                    `json:"name" yaml:"name"`
+	Upload              int64                     `json:"upload" yaml:"upload"`
+	Download            int64                     `json:"download" yaml:"download"`
+	Total               int64                     `json:"total" yaml:"total"`
+	Expire              int64                     `json:"expire" yaml:"expire"`
+	Announcement        string                    `json:"announcement,omitempty" yaml:"announcement,omitempty"`
+	AnnouncementAt      int64                     `json:"announcementAt,omitempty" yaml:"announcementAt,omitempty"`
+	UsageSnapshotFields []string                  `json:"usageSnapshotFields,omitempty" yaml:"usageSnapshotFields,omitempty"`
+	UsageFields         []string                  `json:"usageFields,omitempty" yaml:"usageFields,omitempty"`
+	UsageUpdatedAt      int64                     `json:"usageUpdatedAt,omitempty" yaml:"usageUpdatedAt,omitempty"`
+	UpdateTime          int64                     `json:"updateTime" yaml:"updateTime"`
+	Type                string                    `json:"type" yaml:"type"`
+	URL                 string                    `json:"url" yaml:"url"`
+	Website             string                    `json:"website" yaml:"website"`
+	DecryptPassword     string                    `json:"decryptPassword" yaml:"decryptPassword"`
+	Path                string                    `json:"path" yaml:"path"`
+	Include             string                    `json:"include" yaml:"include"`
+	Exclude             string                    `json:"exclude" yaml:"exclude"`
+	IncludeProtocol     string                    `json:"includeProtocol" yaml:"includeProtocol"`
+	ExcludeProtocol     string                    `json:"excludeProtocol" yaml:"excludeProtocol"`
+	ProxyPrefix         string                    `json:"proxyPrefix" yaml:"proxyPrefix"`
+	RequestProxyMode    string                    `json:"requestProxyMode" yaml:"requestProxyMode"`
+	CustomProxy         string                    `json:"customProxy" yaml:"customProxy"`
+	Disabled            bool                      `json:"disabled" yaml:"disabled"`
+	InSecure            bool                      `json:"inSecure" yaml:"inSecure"`
+	Proxies             []subscriptionProxyConfig `json:"proxies" yaml:"proxies"`
+	RequestMethod       string                    `json:"requestMethod" yaml:"requestMethod"`
+	RequestTimeout      int                       `json:"requestTimeout" yaml:"requestTimeout"`
+	Header              subscriptionHeaderConfig  `json:"header" yaml:"header"`
+	Script              string                    `json:"script" yaml:"script"`
 }
 
 type profileOutboundRefConfig struct {
@@ -193,18 +200,20 @@ type backendNetworkSettings struct {
 }
 
 type scheduledTaskWorkerResultItem struct {
-	OK     bool   `json:"ok"`
-	Result string `json:"result"`
+	Changes *subscriptionCounts `json:"changes,omitempty"`
+	OK      bool                `json:"ok"`
+	Result  string              `json:"result"`
 }
 
 type scheduledTaskWorkerLogRecord struct {
-	Source    string                          `json:"source,omitempty"`
-	Type      string                          `json:"type,omitempty"`
-	ID        string                          `json:"id"`
-	Name      string                          `json:"name"`
-	StartTime int64                           `json:"startTime"`
-	EndTime   int64                           `json:"endTime"`
-	Result    []scheduledTaskWorkerResultItem `json:"result"`
+	Application *subscriptionApplication        `json:"application,omitempty"`
+	Source      string                          `json:"source,omitempty"`
+	Type        string                          `json:"type,omitempty"`
+	ID          string                          `json:"id"`
+	Name        string                          `json:"name"`
+	StartTime   int64                           `json:"startTime"`
+	EndTime     int64                           `json:"endTime"`
+	Result      []scheduledTaskWorkerResultItem `json:"result"`
 }
 
 type scheduledTaskWorkerInfo struct {
@@ -768,10 +777,31 @@ func (w *scheduledTaskWorkerSupervisor) stopScheduler() {
 }
 
 func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([]scheduledTaskWorkerResultItem, error) {
-	dataMutationMu.Lock()
-	defer dataMutationMu.Unlock()
-
 	startTime := time.Now().UnixMilli()
+	var batch *subscriptionBatch
+	result := func() []scheduledTaskWorkerResultItem {
+		dataMutationMu.Lock()
+		defer dataMutationMu.Unlock()
+		batch = w.beginSubscriptionBatch(task)
+		result := w.mutateTask(task, startTime)
+		if batch != nil && batch.before != nil {
+			batch.after = w.generationSnapshot()
+		}
+		return result
+	}()
+	// Network and conversion errors can include a provider URL or raw payload.
+	// Keep the existing status format without persisting that text in task logs.
+	if batch != nil {
+		for i := range result {
+			if !result[i].OK {
+				result[i].Result = fmt.Sprintf("Subscription update failed (item %d). Check source and conversion settings.", i+1)
+			}
+		}
+	}
+	application := w.finishSubscriptionBatch(batch, result)
+	return w.finishTaskLog(task, startTime, result, application)
+}
+func (w *scheduledTaskWorkerSupervisor) mutateTask(task scheduledTaskConfig, startTime int64) []scheduledTaskWorkerResultItem {
 
 	if err := updateScheduledTaskLastTime(task.ID, startTime); err != nil {
 		log.Printf("Failed to persist scheduled task lastTime [%s]: %v", task.Name, err)
@@ -788,7 +818,7 @@ func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([
 		payload, payloadErr := w.buildWorkerTaskPayload(task)
 		if payloadErr != nil {
 			result = []scheduledTaskWorkerResultItem{{OK: false, Result: payloadErr.Error()}}
-			goto finalize
+			return result
 		}
 
 		rawResult, err := w.call("task.run", payload, 2*time.Minute)
@@ -810,15 +840,18 @@ func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([
 		}
 	}
 
-finalize:
+	return result
+}
+func (w *scheduledTaskWorkerSupervisor) finishTaskLog(task scheduledTaskConfig, startTime int64, result []scheduledTaskWorkerResultItem, application *subscriptionApplication) ([]scheduledTaskWorkerResultItem, error) {
 	record := scheduledTaskWorkerLogRecord{
-		Source:    "backend",
-		Type:      task.Type,
-		ID:        task.ID,
-		Name:      task.Name,
-		StartTime: startTime,
-		EndTime:   time.Now().UnixMilli(),
-		Result:    result,
+		Application: application,
+		Source:      "backend",
+		Type:        task.Type,
+		ID:          task.ID,
+		Name:        task.Name,
+		StartTime:   startTime,
+		EndTime:     time.Now().UnixMilli(),
+		Result:      result,
 	}
 
 	w.recordLog(record)
@@ -1623,6 +1656,17 @@ func (w *scheduledTaskWorkerSupervisor) runSubscriptionTask(
 		}
 		output = append(output, scheduledTaskWorkerResultItem{OK: true, Result: message})
 	}
+	if saved, err := loadSubscriptions(); err == nil {
+		summaries := make(map[string]*subscriptionCounts, len(saved))
+		for _, sub := range saved {
+			summaries[sub.ID] = sub.LastDiff.counts()
+		}
+		for index, id := range ids {
+			if output[index].OK {
+				output[index].Changes = summaries[id]
+			}
+		}
+	}
 	return output
 }
 
@@ -1656,8 +1700,9 @@ func (w *scheduledTaskWorkerSupervisor) runAllSubscriptionsTask() ([]scheduledTa
 		*subscribe = update.Subscription
 		updates = append(updates, update)
 		output = append(output, scheduledTaskWorkerResultItem{
-			OK:     true,
-			Result: fmt.Sprintf("Subscription [%s] updated successfully.", subscribe.Name),
+			OK:      true,
+			Result:  fmt.Sprintf("Subscription [%s] updated successfully.", subscribe.Name),
+			Changes: subscribe.LastDiff.counts(),
 		})
 	}
 
@@ -2094,6 +2139,7 @@ func (w *scheduledTaskWorkerSupervisor) loadSubscriptionBody(
 		for key, value := range subscribe.Header.Response {
 			result.Headers.Set(key, value)
 		}
+		subscribe.readAnnouncement(result.Headers, time.Now().UnixMilli())
 		for _, h := range result.Headers.Values("Subscription-Userinfo") {
 			parseSubscriptionUserInfo(userInfo, h)
 		}

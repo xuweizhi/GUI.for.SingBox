@@ -6,7 +6,9 @@ import { useI18n, I18nT } from 'vue-i18n'
 import { BrowserOpenURL, ClipboardSetText } from '@/bridge'
 import { DraggableOptions } from '@/constant/app'
 import { RequestProxyMode, View } from '@/enums/app'
+import { useSubscriptionAlerts } from '@/hooks/useSubscriptionAlerts'
 import {
+  useKernelApiStore,
   useProfilesStore,
   useNodeGroupsStore,
   useSubscribesStore,
@@ -101,8 +103,30 @@ const menuList: App.Menu[] = [
 const { t } = useI18n()
 const appStore = useAppStore()
 const profilesStore = useProfilesStore()
+const kernel = useKernelApiStore()
+const changeKinds = ['added', 'removed', 'renamed', 'changed'] as const
+const applicationStatus = (subscription: App.Subscription) => {
+  const profile = profilesStore.currentProfile
+  if (!profile || !profileUsesSubscription(profile, subscription.id, groupsStore.nodeGroups))
+    return 'unused'
+  if (!kernel.running) return 'pending'
+  const version = kernel.subscriptionVersion(subscription.id)
+  if (!version) return 'unknown'
+  return version === subscription.lastDiff?.version ? 'applied' : 'pending'
+}
+function changeNames(s: App.Subscription, kind: (typeof changeKinds)[number]) {
+  const names = new Map(s.proxies.map((node) => [node.id, node.tag]))
+  const renamed = new Set(s.lastDiff?.alsoRenamed)
+  return s.lastDiff?.[kind]
+    .map(
+      (id) =>
+        (names.get(id) || id) + (renamed.has(id) ? ' (' + t('subscribes.diff.renamed') + ')' : ''),
+    )
+    .join(' · ')
+}
 const groupsStore = useNodeGroupsStore()
 const subscribeStore = useSubscribesStore()
+const alerts = useSubscriptionAlerts(() => subscribeStore.subscribes)
 const appSettingsStore = useAppSettingsStore()
 const pluginsStore = usePluginsStore()
 const usedBy = (id: string) =>
@@ -230,11 +254,12 @@ const handleSyncOutboundRefs = async () => {
   }
 }
 
-const handleEditProxies = (id: string, editor = false) => {
+const handleEditProxies = (id: string, editor = false, startWizard = false) => {
   const sub = subscribeStore.getSubscribeById(id)
   if (sub) {
     const m = modal({ title: sub.name, height: '90', width: '90' })
-    m.setContent(editor ? ProxiesEditor : ProxiesView, { sub }).open()
+    if (editor) m.setContent(ProxiesEditor, { sub, startWizard }).open()
+    else m.setContent(ProxiesView, { sub }).open()
   }
 }
 
@@ -496,6 +521,50 @@ const onSortUpdate = debounce(
         </span>
       </div>
 
+      <div v-if="alerts[s.id]?.stale" class="text-12 text-muted mt-6">
+        {{ t('subscribes.alerts.stale') }}
+      </div>
+      <div v-if="alerts[s.id]?.warnings.length" class="flex flex-wrap gap-6 mt-6">
+        <span
+          v-for="warning in alerts[s.id]!.warnings"
+          :key="warning"
+          class="usage-alert text-12 font-bold rounded-8"
+          :class="{ urgent: warning === 'expired' || warning === 'depleted' }"
+          >{{ t('subscribes.alerts.' + warning) }}</span
+        >
+      </div>
+      <details v-if="s.type === 'Http' && s.announcement" class="text-12 mt-8 break-all">
+        <summary class="cursor-pointer">
+          {{ t('subscribes.alerts.notice') }}
+          <span v-if="s.announcementAt" class="text-muted"
+            >· {{ formatDate(s.announcementAt, 'YYYY-MM-DD HH:mm') }}</span
+          >
+        </summary>
+        <div class="mt-6" style="white-space: pre-wrap; max-height: 10em; overflow: auto">
+          {{ s.announcement }}
+        </div>
+      </details>
+      <details v-if="s.lastDiff" class="text-12 mt-8 break-all">
+        <summary class="cursor-pointer">
+          {{
+            t('subscribes.diff.counts', [
+              s.lastDiff.added.length,
+              s.lastDiff.removed.length,
+              s.lastDiff.renamed.length,
+              s.lastDiff.changed.length,
+            ])
+          }}
+          · {{ t('subscribes.diff.' + applicationStatus(s)) }}
+        </summary>
+        <template v-for="kind in changeKinds" :key="kind">
+          <div v-if="s.lastDiff[kind].length" class="mt-6">
+            {{ t('subscribes.diff.' + kind) }} · {{ changeNames(s, kind) }}
+          </div>
+        </template>
+        <div v-if="s.lastDiff.dns">{{ t('subscribes.diff.dns') }}</div>
+        <div v-if="s.lastDiff.reordered">{{ t('subscribes.diff.reordered') }}</div>
+        <small>{{ t('subscribes.diff.hint') }}</small>
+      </details>
       <div v-if="usedBy(s.id).length" class="flex flex-wrap items-center gap-6 mt-8 text-12">
         <span class="text-muted">{{ t('nodeGroups.dependencies') }}</span>
         <RouterLink
@@ -520,6 +589,13 @@ const onSortUpdate = debounce(
         <Button type="text" size="small" @click="handleEditProxies(s.id)">
           {{ t('subscribes.editProxies') }}
         </Button>
+        <Button
+          v-if="s.type === 'Manual'"
+          type="text"
+          size="small"
+          @click="handleEditProxies(s.id, true, true)"
+          >Tailscale</Button
+        >
         <Button type="text" size="small" class="ml-auto" @click="handleShowSubForm(s.id)">
           {{ t('common.edit') }}
         </Button>
@@ -529,6 +605,16 @@ const onSortUpdate = debounce(
 </template>
 
 <style lang="less" scoped>
+.usage-alert {
+  background: var(--warning-soft);
+  border: 1px solid color-mix(in srgb, var(--warning-color) 40%, transparent);
+  padding: 2px 6px;
+}
+.usage-alert.urgent {
+  color: var(--danger-color);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
 .subscription-usage {
   display: flex;
   flex-wrap: wrap;

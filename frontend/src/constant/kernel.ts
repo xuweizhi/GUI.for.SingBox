@@ -15,6 +15,7 @@ import {
   Network,
 } from '@/enums/kernel'
 
+export const CoreApplyJournal = 'data/.core-apply/pending.json'
 export const CoreWorkingDirectory = 'data/sing-box'
 export const CorePidFilePath = CoreWorkingDirectory + '/pid.txt'
 export const CoreLogFilePath = CoreWorkingDirectory + '/sing-box.log'

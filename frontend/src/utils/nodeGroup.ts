@@ -2,6 +2,7 @@ export interface ResolvedNodeGroupNode {
   subscription: App.Subscription
   proxy: App.Subscription['proxies'][number]
   key: string
+  pinned?: boolean
   match?: {
     field: App.NodeGroupMatchField
     value: string
@@ -30,6 +31,12 @@ export type NodeGroupIssue =
 export interface NodeGroupResolution {
   nodes: ResolvedNodeGroupNode[]
   issues: NodeGroupIssue[]
+  exceptions?: {
+    key: string
+    member: App.NodeGroupMember
+    label: string
+    status: 'inactive' | 'missing' | 'overflow' | 'pinned' | 'override' | 'excluded' | 'conflict'
+  }[]
 }
 
 export interface NodeGroupDependency {
@@ -345,18 +352,47 @@ export const resolveNodeGroup = (
   }
 
   const matchField = group.match_field ?? 'all'
+  const exceptions: NonNullable<NodeGroupResolution['exceptions']> = []
+  const result: NodeGroupResolution = { nodes, issues }
+  const keyOf = (member: App.NodeGroupMember) =>
+    nodeGroupNodeKey(member.subscription_id, member.node_id)
+  const pinned = new Map((group.pinned_members ?? []).map((member) => [keyOf(member), member]))
+  const excluded = new Map((group.excluded_members ?? []).map((member) => [keyOf(member), member]))
+  const full = () => group.max_nodes > 0 && nodes.length >= group.max_nodes
+  for (const [key, member] of new Map([...pinned, ...excluded])) {
+    const subscription = subscriptionsById.get(member.subscription_id)
+    const proxy = subscription?.proxies.find((candidate) => candidate.id === member.node_id)
+    const label = proxy?.tag || member.last_known_tag || member.node_id
+    let status: (typeof exceptions)[number]['status']
+    if (excluded.has(key) && pinned.has(key)) status = 'conflict'
+    else if (subscription && (subscription.disabled || !sourceIds.has(subscription.id)))
+      status = 'inactive'
+    else if (!subscription || !proxy) status = 'missing'
+    else if (excluded.has(key)) status = 'excluded'
+    else if (full()) status = 'overflow'
+    else {
+      const value = getMatchValue(matchField, subscription, proxy)
+      status = (include && !include.test(value)) || exclude?.test(value) ? 'override' : 'pinned'
+      nodes.push({ key, subscription, proxy, pinned: true })
+      seen.add(key)
+    }
+    exceptions.push({ key, member, label, status })
+  }
+  if (exceptions.length) result.exceptions = exceptions
+  if (full()) return result
   for (const subscription of subscriptions) {
     if (subscription.disabled || !sourceIds.has(subscription.id)) continue
     for (const proxy of subscription.proxies) {
+      if (excluded.has(nodeGroupNodeKey(subscription.id, proxy.id))) continue
       const text = getMatchValue(matchField, subscription, proxy)
       if (include && !include.test(text)) continue
       if (exclude?.test(text)) continue
       addNode(subscription, proxy, { field: matchField, value: text })
-      if (group.max_nodes > 0 && nodes.length >= group.max_nodes) return { nodes, issues }
+      if (full()) return result
     }
   }
 
-  return { nodes, issues }
+  return result
 }
 
 export const getNodeGroupDependencies = (
@@ -367,7 +403,9 @@ export const getNodeGroupDependencies = (
   const byId = new Map(nodeGroups.map((group) => [group.id, group]))
   return profiles.flatMap((profile) =>
     profile.outbounds.flatMap((outbound) => {
-      if (outbound.outbounds.some((member) => member.type === 'NodeGroup' && member.id === groupId)) {
+      if (
+        outbound.outbounds.some((member) => member.type === 'NodeGroup' && member.id === groupId)
+      ) {
         return [
           {
             profileId: profile.id,

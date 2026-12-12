@@ -24,6 +24,7 @@ import {
   usePluginsStore,
   useLogsStore,
   useProfilesStore,
+  useKernelApiStore,
 } from '@/stores'
 import { eventBus, ignoredError, stringifyNoFolding } from '@/utils'
 import { parseResourceList, withConfigMutation } from '@/utils/configPersistence'
@@ -61,8 +62,9 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
   let ownershipRetry: ReturnType<typeof setTimeout> | undefined
   let ownershipRetryDelay = 1000
   let metadataRetry: ReturnType<typeof setTimeout> | undefined
-  const logKey = (record: Pick<ScheduledTaskWorkerLogRecord, 'id' | 'startTime' | 'endTime'>) =>
-    `${record.id}:${record.startTime}:${record.endTime}`
+  const logKey = (
+    record: Pick<ScheduledTaskWorkerLogRecord, 'id' | 'startTime' | 'endTime' | 'application'>,
+  ) => record.application?.batch || `${record.id}:${record.startTime}:${record.endTime}`
   const rememberLog = (key: string) => {
     seenLogs.add(key)
     if (seenLogs.size > 1000) seenLogs.delete(seenLogs.values().next().value!)
@@ -192,6 +194,14 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
   const refreshTaskMetadata = async (record: ScheduledTaskWorkerLogRecord) => {
     if (!record.result.some((item) => item.ok)) return
     const type = record.type || getScheduledTaskById(record.id || '')?.type
+    if (record.application) {
+      const subs = useSubscribesStore()
+      if (type === ScheduledTasksType.UpdateAllSubscriptionAndSyncOutboundRefs)
+        await useProfilesStore().reloadFromDisk()
+      const changedIds = await subs.reloadFromDisk()
+      await useKernelApiStore().syncSubscriptionApplication(record.application, changedIds)
+      return
+    }
     switch (type) {
       case ScheduledTasksType.UpdateSubscription:
       case ScheduledTasksType.UpdateAllSubscription:

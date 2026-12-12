@@ -11,6 +11,7 @@ func TestUpdateSubscriptionSettings(t *testing.T) {
 	const original = "- id: a\n  url: old\n  requestTimeout: 15\n  proxies: [{tag: current}]\n  future: keep\n- id: b\n  url: other\n"
 	backendFixtureWrite(t, subscribesFilePath, original)
 	changes := map[string]subscriptionSettingChange{
+		"updatePolicy":   {Before: nil, After: "apply-test"},
 		"url":            {Before: "old", After: "new"},
 		"requestTimeout": {Before: float64(15), After: float64(30)},
 	}
@@ -22,7 +23,7 @@ func TestUpdateSubscriptionSettings(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(saved), &records); err != nil {
 		t.Fatal(err)
 	}
-	if records[0].URL != "new" || records[0].RequestTimeout != 30 || records[0].Proxies[0].Tag != "current" || records[0].Extra["future"] != "keep" || records[1].URL != "other" {
+	if records[0].UpdatePolicy != "apply-test" || records[0].URL != "new" || records[0].RequestTimeout != 30 || records[0].Proxies[0].Tag != "current" || records[0].Extra["future"] != "keep" || records[1].URL != "other" {
 		t.Fatal("changed unrelated subscription data or failed to save edited fields")
 	}
 	if err := updateSubscriptionSettings("a", changes); err != nil {

@@ -160,6 +160,48 @@ describe('GroupsController latency tasks', () => {
   })
   afterEach(() => vi.useRealTimers())
 
+  it('keeps other group tests running when a pre-proxy selection changes', async () => {
+    const chained = deferredTask()
+    const independent = deferredTask()
+    mocks.store.nodeDetours = new Map([['HK', 'upstream']])
+    mocks.store.proxies.upstream = {
+      ...proxies().Proxy,
+      name: 'upstream',
+      now: 'A',
+      all: ['A', 'B'],
+    }
+    mocks.store.proxies.Second = { ...proxies().Proxy, name: 'Second', now: 'US', all: ['US'] }
+    mocks.store.proxies.US = { ...proxies().HK, name: 'US' }
+    mocks.submit.mockReturnValueOnce(chained).mockReturnValueOnce(independent)
+    const wrapper = mountController()
+    try {
+      await wrapper.get('[data-test="group-delay-Proxy"]').trigger('click')
+      await wrapper.get('[data-test="group-delay-Second"]').trigger('click')
+      mocks.store.proxies.upstream.now = 'B'
+      await flushTasks()
+      expect(chained.cancel).toHaveBeenCalledOnce()
+      expect(independent.cancel).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-test="cancel-Second"]').exists()).toBe(true)
+      chained.resolve(summary({ cancelled: true }))
+      independent.resolve(summary())
+      await flushTasks()
+    } finally {
+      wrapper.unmount()
+      delete mocks.store.nodeDetours
+    }
+  })
+
+  it('retests only failed visible members', async () => {
+    mocks.store.proxies.JP.history = [{ delay: 0, time: new Date().toISOString() }]
+    const task = deferredTask()
+    mocks.submit.mockReturnValueOnce(task)
+    const wrapper = mountController()
+    await wrapper.get('[data-action="test-scope"]').setValue('failed')
+    expect(mocks.submit.mock.calls[0]![0].nodes).toEqual(['JP'])
+    task.resolve(summary())
+    wrapper.unmount()
+  })
+
   it('submits a group with settings, applies mixed results, reports summary and refreshes once', async () => {
     mocks.submit.mockImplementationOnce((options: any) => {
       expect(options).toMatchObject({

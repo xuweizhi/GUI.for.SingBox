@@ -206,12 +206,13 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
     githubApiToken: '',
     githubDownloadAcceleration: false,
     githubDownloadMirror: '',
-    navigationVersion: 2,
+    navigationVersion: 3,
     pages: [
       'Overview',
       'PolicyGroups',
       'Connections',
       'Logs',
+      'Statistics',
       'NodeGroups',
       'NetCheck',
       'Profiles',
@@ -270,6 +271,14 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
       settings.pages = [
         ...new Set([...settings.pages, 'PolicyGroups', 'Connections', 'Logs', 'NodeGroups']),
       ]
+    }
+    const navigationVersion =
+      parsedSettings && typeof parsedSettings === 'object' && 'navigationVersion' in parsedSettings
+        ? Number(parsedSettings.navigationVersion)
+        : 0
+    if (navigationVersion < 3) {
+      settings.pages = [...new Set([...settings.pages, 'Statistics'])]
+      settings.navigationVersion = 3
     }
     await appStore.loadLocales(false, false)
     const loginLang = loginChoices.lang

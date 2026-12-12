@@ -1,9 +1,10 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { EditorView } from 'codemirror'
 import { afterEach, expect, it, vi } from 'vitest'
+const editSubscribe = vi.hoisted(() => vi.fn())
 vi.mock('@/stores', () => ({
   useAppSettingsStore: () => ({ themeMode: 'light' }),
-  useSubscribesStore: () => ({ editSubscribe: vi.fn() }),
+  useSubscribesStore: () => ({ editSubscribe }),
 }))
 const real = vi.hoisted(() => ({ debounce: undefined as any }))
 vi.mock('@/utils', () => ({
@@ -29,12 +30,10 @@ vi.mock('@/utils/completion', () => ({ getCompletions: () => [] }))
 vi.mock('@/components/Modal/index.vue', () => ({ IS_IN_MODAL: 'IS_IN_MODAL' }))
 vi.mock('@/bridge', () => ({
   ReadFile: vi.fn().mockResolvedValue('[]'),
-  WriteFile: vi.fn().mockResolvedValue(undefined),
 }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (k: string) => k }) }))
 import { debounce } from '@/utils/others'
 real.debounce = debounce
-import { WriteFile } from '@/bridge'
 import ProxiesEditor from '@/views/SubscribesView/components/ProxiesEditor.vue'
 
 import CodeEditor from '@/components/CodeEditor/index.vue'
@@ -44,7 +43,7 @@ afterEach(() => {
 it.each([100, 350])(
   'saves the latest typed code when Save is clicked %d ms after typing',
   async (delay) => {
-    vi.mocked(WriteFile).mockClear()
+    editSubscribe.mockClear()
     Range.prototype.getClientRects = () => [] as any
     Range.prototype.getBoundingClientRect = () => ({
       x: 0,
@@ -85,9 +84,10 @@ it.each([100, 350])(
     await vi.advanceTimersByTimeAsync(delay)
     await (wrapper.vm as any).modalSlots.submit().props.onClick()
     try {
-      expect(WriteFile).toHaveBeenCalledWith(
-        'data/review.json',
-        JSON.stringify(JSON.parse(edited), null, 2),
+      expect(editSubscribe).toHaveBeenCalledWith(
+        'sub',
+        expect.objectContaining({ path: 'data/review.json' }),
+        expect.objectContaining({ content: JSON.stringify(JSON.parse(edited), null, 2) }),
       )
     } finally {
       wrapper.unmount()
@@ -129,8 +129,10 @@ it('initializes each diff pane with its own document', async () => {
     global: { stubs: { Button: true } },
   })
   await vi.advanceTimersByTimeAsync(0)
-  expect(wrapper.findAll('.cm-editor').map((el) =>
-    EditorView.findFromDOM(el.element as HTMLElement)!.state.doc.toString(),
-  )).toEqual(['before', 'after'])
+  expect(
+    wrapper
+      .findAll('.cm-editor')
+      .map((el) => EditorView.findFromDOM(el.element as HTMLElement)!.state.doc.toString()),
+  ).toEqual(['before', 'after'])
   wrapper.unmount()
 })

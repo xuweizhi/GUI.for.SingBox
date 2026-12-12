@@ -144,6 +144,8 @@ const createController = () => {
     switchNode: vi.fn().mockResolvedValue({ ok: true as const }),
     toggleFavorite: vi.fn(),
     testNode: vi.fn().mockResolvedValue({ ok: true as const }),
+    testBatch: vi.fn(),
+    targets: () => ['HK 01'],
     testGroup: vi.fn().mockResolvedValue(undefined),
     cancelGroupTest: vi.fn(),
     startPolling: vi.fn(),
@@ -322,7 +324,9 @@ describe('NodeSelectorModal', () => {
     controller.switchingNode.value = 'JP 01'
     const wrapper = mountModal(controller)
 
-    expect((wrapper.get('[data-node="JP 01"] .node-name').element as HTMLButtonElement).disabled).toBe(true)
+    expect(
+      (wrapper.get('[data-node="JP 01"] .node-name').element as HTMLButtonElement).disabled,
+    ).toBe(true)
     await wrapper.get('[data-node="JP 01"]').trigger('click')
 
     expect(controller.switchNode).not.toHaveBeenCalled()
@@ -344,6 +348,8 @@ describe('NodeSelectorModal', () => {
     const controller = createController()
     const wrapper = mountModal(controller)
 
+    await wrapper.get('[data-action="test-scope"]').setValue('visible')
+    expect(controller.testBatch).toHaveBeenCalledWith('visible')
     await wrapper.get('[data-action="test-group"]').trigger('click')
     controller.batch.value.running = true
     await wrapper.vm.$nextTick()
@@ -393,7 +399,9 @@ describe('NodeSelectorModal', () => {
     controller.readonlyMode = computed(() => true)
     const wrapper = mountModal(controller)
 
-    expect((wrapper.get('[data-node="JP 01"] .node-name').element as HTMLButtonElement).disabled).toBe(true)
+    expect(
+      (wrapper.get('[data-node="JP 01"] .node-name').element as HTMLButtonElement).disabled,
+    ).toBe(true)
     await wrapper.get('[data-node="JP 01"]').trigger('click')
     await wrapper.get('[data-delay="JP 01"]').trigger('click')
 

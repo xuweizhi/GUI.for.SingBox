@@ -12,6 +12,10 @@ type App struct {
 	Ctx           context.Context
 	Headless      *HeadlessRuntime
 	TaskWorker    *scheduledTaskWorkerSupervisor
+	statistics    *statisticsService
+	lifecycle     sync.Mutex
+	lastOperation string
+	lastApply     coreApplyResult
 	coreStartTime int64
 	coreProcess   *os.Process // Protected by coreStartMu; independent of exec.Cmd.Wait.
 	workerOnce    sync.Once
@@ -115,9 +119,13 @@ type KernelRuntimeConfig struct {
 }
 
 type KernelSettings struct {
-	Branch string              `yaml:"branch"`
-	Main   KernelRuntimeConfig `yaml:"main"`
-	Alpha  KernelRuntimeConfig `yaml:"alpha"`
+	Profile          string              `yaml:"profile"`
+	TestURL          string              `yaml:"testUrl"`
+	TestTimeout      int                 `yaml:"testTimeout"`
+	ConcurrencyLimit int                 `yaml:"concurrencyLimit"`
+	Branch           string              `yaml:"branch"`
+	Main             KernelRuntimeConfig `yaml:"main"`
+	Alpha            KernelRuntimeConfig `yaml:"alpha"`
 }
 
 type WriteTracker struct {

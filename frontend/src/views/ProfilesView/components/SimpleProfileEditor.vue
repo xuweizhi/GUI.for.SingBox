@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import { compileServiceDns, isDomainService } from '@/utils/serviceDns'
 import { DefaultOutboundIds } from '@/constant/outbound'
 import { DefaultRouteRule } from '@/constant/profile'
 import {
@@ -543,6 +544,45 @@ const addRulePreProxyMode = ref<'inherit' | 'none' | 'replace-group' | 'stack-gr
 const addRulePreProxyGroupId = ref('')
 const addRulePreProxyBehavior = ref<NodeGroupOutletBehavior>('manual')
 
+const serviceDnsId = ref('')
+const serviceDnsAvailable = computed(() => {
+  if (addRuleTargetType.value === 'block') return false
+  const original = profile.value.route.rules.find((rule) => rule.id === editingRuleId.value)
+  if (original && (original.invert || original.action !== RuleAction.Route)) return false
+  if (editingNonRulesetType.value)
+    return isDomainService(
+      editingNonRulesetType.value,
+      editingNonRulesetPayload.value,
+      profile.value.route.rule_set,
+    )
+  if (addRuleSourceType.value === 'preset')
+    return !!CommonServiceRulesetPresets.find((item) => item.id === addRulePresetId.value)
+      ?.domainOnly
+  return (
+    addRuleSourceType.value === 'existing' &&
+    isDomainService(RuleType.RuleSet, addRuleExistingId.value, profile.value.route.rule_set)
+  )
+})
+const serviceDnsOptions = computed(() => [
+  { label: t('profileSimple.inheritDns'), value: '' },
+  ...profile.value.dns.servers.map((item) => ({ label: item.tag, value: item.id })),
+])
+const describeServiceDns = (id: string) => {
+  const server = profile.value.dns.servers.find((item) => item.id === id)
+  if (!server) return t('profileSimple.invalidServiceDns')
+  const via =
+    profile.value.outbounds.find((outbound) => outbound.id === server.detour)?.tag || server.detour
+  return server.tag + (via ? ' → ' + via : '')
+}
+const servicePreview = computed(() => {
+  const { route, dns, outbounds } = profile.value
+  try {
+    return compileServiceDns(route.rules, route.rule_set, dns.servers, outbounds)
+  } catch (error) {
+    return { rules: [], conflicts: [] as string[], error: String(error) }
+  }
+})
+
 const servicePresetOptions = computed(() =>
   CommonServiceRulesetPresets.map((preset) => ({
     label: `${t(preset.labelKey)} (${preset.tag})`,
@@ -582,6 +622,7 @@ const addRulePreProxyModeOptions = computed(() => {
 })
 
 const openAddServiceRule = () => {
+  serviceDnsId.value = ''
   editingRuleId.value = ''
   editingNonRulesetType.value = ''
   editingNonRulesetPayload.value = ''
@@ -601,6 +642,7 @@ const openAddServiceRule = () => {
 }
 
 const openEditServiceRule = (rule: App.Rule) => {
+  serviceDnsId.value = rule.service_dns_server_id || ''
   editingRuleId.value = rule.id
   editingCustomOutboundId.value = ''
   editingCustomPreProxyOutletId.value = ''
@@ -656,6 +698,14 @@ const openEditServiceRule = (rule: App.Rule) => {
 }
 
 const confirmAddServiceRule = () => {
+  if (
+    serviceDnsId.value &&
+    (!serviceDnsAvailable.value ||
+      !profile.value.dns.servers.some((item) => item.id === serviceDnsId.value))
+  ) {
+    message.warn('profileSimple.invalidServiceDns')
+    return false
+  }
   // Validate both source and target before mutating profile.route.rule_set or profile.outbounds.
   let presetSpec: ServiceRulesetPreset | undefined
   let localSpec: App.RuleSet | undefined
@@ -782,6 +832,8 @@ const confirmAddServiceRule = () => {
       existing.type = nextType
       existing.payload = nextPayload
       existing.outbound = outboundId
+      if (serviceDnsId.value) existing.service_dns_server_id = serviceDnsId.value
+      else delete existing.service_dns_server_id
       return
     }
   }
@@ -792,6 +844,7 @@ const confirmAddServiceRule = () => {
     payload: nextPayload,
     action: RuleAction.Route,
     outbound: outboundId,
+    ...(serviceDnsId.value ? { service_dns_server_id: serviceDnsId.value } : {}),
   }
   const insertIdx = profile.value.route.rules.findIndex(
     (item) => item.type === RuleType.InsertionPoint,
@@ -1050,6 +1103,12 @@ const handleSelectDnsPreset = (preset: App.DnsPreset) => {
           <Tag size="small" color="cyan">{{ describeRulePayload(rule) }}</Tag>
           <span class="text-muted">→</span>
           <Tag size="small" color="blue">{{ describeRuleTarget(rule) }}</Tag>
+          <Tag v-if="rule.service_dns_server_id" size="small"
+            >DNS · {{ describeServiceDns(rule.service_dns_server_id) }}</Tag
+          >
+          <small v-if="servicePreview.conflicts.includes(rule.id)">{{
+            t('profileSimple.dnsPriority')
+          }}</small>
           <div class="ml-auto flex items-center gap-2">
             <Button
               icon="edit"
@@ -1071,7 +1130,20 @@ const handleSelectDnsPreset = (preset: App.DnsPreset) => {
         </div>
       </div>
 
-      <div v-if="otherAdvancedRulesCount > 0" class="mt-10 flex items-center gap-8 text-12 text-muted">
+      <div v-if="'error' in servicePreview" role="alert">{{ servicePreview.error }}</div>
+      <details v-if="servicePreview.rules.length" class="mt-10 text-12">
+        <summary>{{ t('profileSimple.serviceDnsOrder') }}</summary>
+        <p>{{ t('profileSimple.serviceDnsHint') }}</p>
+        <ol>
+          <li v-for="(entry, index) in servicePreview.rules" :key="index" class="break-all">
+            {{ JSON.stringify(entry) }}
+          </li>
+        </ol>
+      </details>
+      <div
+        v-if="otherAdvancedRulesCount > 0"
+        class="mt-10 flex items-center gap-8 text-12 text-muted"
+      >
         <span>{{ t('profileSimple.advancedRulesSummary', [otherAdvancedRulesCount]) }}</span>
         <Button type="link" size="small" @click="emit('openAdvancedStep', 4)">
           {{ t('profileSimple.modeAdvanced') }}
@@ -1222,6 +1294,14 @@ const handleSelectDnsPreset = (preset: App.DnsPreset) => {
           </div>
         </div>
       </template>
+      <div v-if="serviceDnsAvailable || serviceDnsId" class="form-item">
+        {{ t('profileSimple.serviceDns') }}
+        <Select v-model="serviceDnsId" :options="serviceDnsOptions" data-testid="service-dns" />
+      </div>
+      <small v-if="!serviceDnsAvailable">{{ t('profileSimple.dnsDomainsOnly') }}</small>
+      <p v-if="serviceDnsId" class="text-12 text-muted">
+        {{ describeServiceDns(serviceDnsId) }} · {{ t('profileSimple.serviceDnsHint') }}
+      </p>
     </Modal>
   </div>
 </template>

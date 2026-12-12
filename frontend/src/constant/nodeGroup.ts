@@ -6,6 +6,8 @@ export const DefaultNodeGroup = (): App.NodeGroup => ({
   icon: '',
   mode: 'manual',
   members: [],
+  pinned_members: [],
+  excluded_members: [],
   source_scope: 'all',
   subscription_ids: [],
   match_field: 'all',

@@ -146,14 +146,30 @@ const clearLogs = async () => {
       </Button>
     </div>
 
-    <Table
-      v-else
-      :columns="columns"
-      :data-source="filteredLogs"
-      sort="startTime"
-      class="mt-8"
-    >
+    <Table v-else :columns="columns" :data-source="filteredLogs" sort="startTime" class="mt-8">
       <template #result="{ record }">
+        <div v-if="record.application" class="text-left text-12 mb-6">
+          {{ t('subscribes.apply.' + record.application.state) }} ·
+          {{ record.application.batch.slice(0, 8) }}
+          <div v-if="record.application.reason">
+            {{ t('subscribes.apply.' + record.application.reason) }}
+          </div>
+          <div v-if="record.application.tested || record.application.skipped">
+            {{
+              t('subscribes.apply.checks', [
+                record.application.tested || 0,
+                record.application.failed || 0,
+                record.application.skipped || 0,
+              ])
+            }}
+            <span v-for="(count, kind) in record.application.errors" :key="String(kind)">
+              · {{ kind }} {{ count }}</span
+            >
+            <RouterLink v-if="record.application.failed" to="/netcheck">{{
+              t('router.netcheck')
+            }}</RouterLink>
+          </div>
+        </div>
         <div class="flex flex-col gap-6 text-left">
           <div
             v-for="(item, index) in record.result"
@@ -164,6 +180,17 @@ const clearLogs = async () => {
               >●</span
             >
             {{ item.result }}
+            <span v-if="item.changes">
+              ·
+              {{
+                t('subscribes.diff.counts', [
+                  item.changes.added,
+                  item.changes.removed,
+                  item.changes.renamed,
+                  item.changes.changed,
+                ])
+              }}</span
+            >
           </div>
         </div>
       </template>

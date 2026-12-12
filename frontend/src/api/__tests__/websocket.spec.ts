@@ -21,6 +21,20 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('review UI WebSocket lifecycle', () => {
+  it('notifies only on unexpected disconnects from the current stream', () => {
+    const onDisconnect = vi.fn()
+    const channel = new WebSockets({}).createWS({ url: '/logs', cb: vi.fn(), onDisconnect })
+    channel.connect()
+    const stale = instances[0]!.onclose!
+    channel.connect()
+    stale()
+    expect(onDisconnect).not.toHaveBeenCalled()
+    instances[1]!.onclose!()
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    channel.disconnect()
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
   it('must not reopen a disconnected stream with a pending reconnect timer', () => {
     const channel = new WebSockets({ base: 'ws://core' }).createWS({ url: '/traffic', cb: vi.fn() })
     channel.connect()

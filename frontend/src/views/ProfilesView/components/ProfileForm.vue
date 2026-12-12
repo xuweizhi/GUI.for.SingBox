@@ -161,7 +161,7 @@ const validationReport = computed(() => {
   let dnsCount = p.dns.final && !serverIds.has(p.dns.final) ? 1 : 0
   const routeRuleLost = (rule: App.Rule) => {
     if (rule.type === RuleType.InsertionPoint) return false
-    let lost = !rule.payload
+    let lost = !rule.payload || (!!rule.service_dns_server_id && !serverIds.has(rule.service_dns_server_id))
     if (rule.action === RuleAction.Route) lost ||= !outboundIds.has(rule.outbound)
     else if (rule.action === RuleAction.RouteOptions) lost ||= !isValidJson(rule.outbound)
     if (rule.type === RuleType.Inbound) lost ||= !inboundIds.has(rule.payload)

@@ -2,22 +2,20 @@
 import { ref, inject, h } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { FileExists, ReadFile, WriteFile } from '@/bridge'
+import { FileExists, ReadFile } from '@/bridge'
 import { useFormDraft } from '@/hooks/useFormDraft'
 import { useSubscribesStore } from '@/stores'
-import {
-  deepClone,
-  message,
-  omitArray,
-  reconcileSubscriptionProxyIds,
-  sampleID,
-} from '@/utils'
+import { deepClone, message, omitArray, reconcileSubscriptionProxyIds, sampleID } from '@/utils'
 import { extractSubscriptionConfig, subscriptionConfigForEditing } from '@/utils/subscriptionConfig'
+import { parseTailscaleDocument } from '@/utils/tailscale'
 
 import Button from '@/components/Button/index.vue'
 
+import TailscaleWizard from './TailscaleWizard.vue'
+
 interface Props {
   sub: App.Subscription
+  startWizard?: boolean
 }
 
 const props = defineProps<Props>()
@@ -36,16 +34,29 @@ const handleCancel = inject('cancel') as any
 const handleSubmit = inject('submit') as any
 const { resetBaseline } = useFormDraft(() => proxiesText.value)
 
-const readContent = () => ReadFile(sub.value.path).catch(async (error) => {
-  if (sub.value.proxies.length || await FileExists(sub.value.path)) throw error
-  return '[]'
-})
+const readContent = () =>
+  ReadFile(sub.value.path).catch(async (error) => {
+    if (sub.value.proxies.length || (await FileExists(sub.value.path))) throw error
+    return '[]'
+  })
 
+const wizard = ref<Recordable>()
+function openWizard() {
+  try {
+    wizard.value = parseTailscaleDocument(proxiesText.value)
+  } catch {
+    message.error(t('tsWizard.invalid'))
+  }
+}
+function updateWizard(text: string) {
+  proxiesText.value = text
+  wizard.value = undefined
+}
 const handleSave = async () => {
-  if (!ready.value || loading.value) return
+  if (!ready.value || loading.value || wizard.value) return
   loading.value = true
   try {
-    const { path, proxies, id } = sub.value
+    const { proxies, id } = sub.value
     const parsed = JSON.parse(proxiesText.value)
     const { outbounds: proxiesWithId, importedDns } = extractSubscriptionConfig(parsed)
     const nextProxies = reconcileSubscriptionProxyIds(
@@ -54,21 +65,15 @@ const handleSave = async () => {
       proxiesWithId,
       sampleID,
     )
-    const next = { ...sub.value, proxies: nextProxies, ...(!Array.isArray(parsed) ? { importedDns } : {}) }
-    const previousContent = await readContent()
-    await WriteFile(path, JSON.stringify(omitArray(proxiesWithId, ['__id_in_gui']), null, 2))
-    try {
-      await subscribeStore.editSubscribe(id, next)
-    } catch (saveError: any) {
-      try {
-        await WriteFile(path, previousContent)
-      } catch (rollbackError: any) {
-        throw new Error(
-          `Failed to save subscription (${saveError.message || saveError}) and restore node cache (${rollbackError.message || rollbackError})`,
-        )
-      }
-      throw saveError
+    const next = {
+      ...sub.value,
+      proxies: nextProxies,
+      ...(!Array.isArray(parsed) ? { importedDns } : {}),
     }
+    await subscribeStore.editSubscribe(id, next, {
+      content: JSON.stringify(omitArray(proxiesWithId, ['__id_in_gui']), null, 2),
+      assignments: [],
+    })
     handleSubmit()
   } catch (error: any) {
     console.log(error)
@@ -100,6 +105,7 @@ const initProxiesText = async () => {
     )
     ready.value = true
     resetBaseline()
+    if (props.startWizard) openWizard()
   } catch (error: any) {
     loadError.value = error?.message || String(error)
     message.error(error?.message || error)
@@ -124,7 +130,7 @@ const modalSlots = {
       {
         type: 'primary',
         loading: loading.value,
-        disabled: !ready.value,
+        disabled: !ready.value || !!wizard.value,
         onClick: handleSave,
       },
       () => t('common.save'),
@@ -136,8 +142,24 @@ defineExpose({ modalSlots })
 
 <template>
   <div ref="formRoot" class="h-full flex flex-col">
-    <div class="text-12 text-secondary mb-8">{{ t('subscribe.endpointEditorHint') }}</div>
-    <CodeEditor v-if="ready" v-model="proxiesText" lang="json" editable class="flex-1 min-h-0" />
+    <div v-if="!wizard" class="flex items-center flex-wrap gap-8 mb-8">
+      <Button v-if="ready" size="small" @click="openWizard">{{ t('tsWizard.title') }}</Button>
+      <span class="text-12 text-secondary">{{ t('subscribe.endpointEditorHint') }}</span>
+    </div>
+    <TailscaleWizard
+      v-if="wizard"
+      :doc="wizard"
+      :remote="sub.type !== 'Manual'"
+      @close="wizard = undefined"
+      @update="updateWizard"
+    />
+    <CodeEditor
+      v-else-if="ready"
+      v-model="proxiesText"
+      lang="json"
+      editable
+      class="flex-1 min-h-0"
+    />
     <div v-else-if="loadError" class="flex-1 flex flex-col items-center justify-center gap-12 p-16">
       <div class="text-13 text-danger text-center break-all" role="alert">{{ loadError }}</div>
       <Button type="primary" size="small" @click="initProxiesText">{{ t('common.retry') }}</Button>

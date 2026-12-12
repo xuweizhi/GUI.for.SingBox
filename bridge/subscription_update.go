@@ -106,6 +106,7 @@ func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdate(current subscr
 			subscribe.Path = processedSubscriptionPath(subscribe.ID, subscribe.URL)
 		}
 	}
+	subscribe.LastDiff = diffSubscription(current, previousNodes, *subscribe, proxies)
 	update.CachePath = resolvePath(subscribe.Path)
 	update.WriteCache = subscribe.Type != "File" || subscribe.URL != subscribe.Path
 	if update.WriteCache {

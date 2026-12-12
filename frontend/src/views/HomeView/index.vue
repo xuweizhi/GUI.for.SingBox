@@ -13,6 +13,7 @@ import KernelLogs from './components/KernelLogs.vue'
 import LogsController from './components/LogsController.vue'
 import OverView from './components/OverView.vue'
 import QuickStart from './components/QuickStart.vue'
+import SubscriptionReminder from './components/SubscriptionReminder.vue'
 
 type HomeTab = 'overview' | 'groups' | 'connections' | 'logs'
 
@@ -136,6 +137,7 @@ const onTabKeydown = (event: KeyboardEvent, index: number) => {
 
 <template>
   <div class="home-view flex flex-col h-full min-h-0">
+    <SubscriptionReminder v-if="activeTab === 'overview'" />
     <div
       v-if="showLaunchpad"
       class="launchpad flex-1 flex flex-col items-center justify-center py-24"

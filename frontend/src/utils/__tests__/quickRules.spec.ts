@@ -15,6 +15,7 @@ vi.mock('@/stores', () => ({
 }))
 
 import {
+  DefaultRouteRule,
   DefaultDns,
   DefaultExperimental,
   DefaultInbounds,
@@ -68,6 +69,41 @@ describe('quick rules & simplified profile rules', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
+
+  it.each([true, false])(
+    'preserves bound DNS after quick lists and detaches edited JSON (insertion point %s)',
+    async (marker) => {
+      const p = createProfile()
+      const server = p.dns.servers.find((s) => s.id === 'Remote-DNS')!
+      p.route.quick_rules = { direct: ['lan.example'], proxy: [], block: [] }
+      p.route.rules.unshift({
+        ...DefaultRouteRule(),
+        type: RuleType.Domain,
+        payload: 'app.example',
+        service_dns_server_id: server.id,
+        outbound: 'Direct',
+        enable: true,
+      })
+      const point = p.dns.rules.find((r) => r.type === RuleType.InsertionPoint)!
+      if (marker && point) p.dns.rules.push({ ...point })
+      if (!marker) p.dns.rules = p.dns.rules.filter((r) => r.type !== RuleType.InsertionPoint)
+      const config = await generateConfig(p, configOptions)
+      const rules = config.dns.rules as Recordable[]
+      const index = rules.findIndex((rule) => rule.domain === 'app.example')
+      expect(rules[index - 1]?.domain_suffix).toBe('lan.example')
+      expect(rules.filter((rule) => rule.domain === 'app.example')).toHaveLength(1)
+      const raw = JSON.parse(JSON.stringify(config))
+      const restored = restoreProfile(raw, p.name, { profile: p, baseline: config })
+      expect(restored.route.rules[0]?.service_dns_server_id).toBe(server.id)
+      raw.dns.rules[index].server = 'Local-DNS'
+      const edited = restoreProfile(raw, p.name, { profile: p, baseline: config })
+      expect(edited.route.rules.some((rule) => rule.service_dns_server_id)).toBe(false)
+      const regenerated = await generateConfig(edited, configOptions)
+      expect(regenerated.dns.rules.filter((r: Recordable) => r.domain === 'app.example')).toEqual([
+        expect.objectContaining({ server: 'Local-DNS' }),
+      ])
+    },
+  )
 
   it('classifies domain, exact domain, keyword, IP/CIDR, and process entries accurately', () => {
     const parsed = parseQuickRuleEntries([
@@ -154,7 +190,9 @@ describe('quick rules & simplified profile rules', () => {
     const config = await generateConfig(profile, configOptions)
 
     // Quick route rules appear after clash_mode (preamble) and before geo rules
-    const clashGlobalIdx = config.route.rules.findIndex((r: Recordable) => r.clash_mode === 'global')
+    const clashGlobalIdx = config.route.rules.findIndex(
+      (r: Recordable) => r.clash_mode === 'global',
+    )
     const blockIdx = config.route.rules.findIndex(
       (r: Recordable) => r.domain_suffix === 'tracker.example',
     )
@@ -321,9 +359,9 @@ describe('quick rules & simplified profile rules', () => {
       .filter((r) => r.type === RuleType.RuleSet)
       .map((r) => r.payload)
     expect(ruleSetRefs.length).toBeGreaterThan(0)
-    expect(ruleSetRefs.every((p) => typeof p === 'string' && p.length > 0 && !p.includes('null'))).toBe(
-      true,
-    )
+    expect(
+      ruleSetRefs.every((p) => typeof p === 'string' && p.length > 0 && !p.includes('null')),
+    ).toBe(true)
     // Regenerating does not duplicate quick DNS rules
     const regenerated = await generateConfig(restored, configOptions)
     const openaiDnsMatches = regenerated.dns.rules.filter(
@@ -354,7 +392,11 @@ describe('quick rules & simplified profile rules', () => {
       id: 'inline-rule',
       type: RuleType.Inline,
       enable: true,
-      payload: JSON.stringify({ type: 'logical', mode: 'or', rules: [{ rule_set: [inlineRs.tag] }] }),
+      payload: JSON.stringify({
+        type: 'logical',
+        mode: 'or',
+        rules: [{ rule_set: [inlineRs.tag] }],
+      }),
       invert: false,
       action: 'route' as any,
       outbound: 'Select',

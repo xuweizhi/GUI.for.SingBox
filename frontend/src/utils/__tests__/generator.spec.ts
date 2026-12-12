@@ -49,8 +49,12 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+
 import { ReadFile } from '@/bridge'
 import {
+  DefaultRouteRule,
   DefaultDns,
   DefaultDnsServer,
   DefaultExperimental,
@@ -63,8 +67,9 @@ import {
   DefaultScript,
 } from '@/constant/profile'
 import { DnsServer, Inbound, Strategy } from '@/enums/kernel'
-import { generateConfig, generateDnsServerURL } from '@/utils/generator'
+import { generateConfigDocument, generateConfig, generateDnsServerURL } from '@/utils/generator'
 import { restoreProfile } from '@/utils/restorer'
+import { generateForWorker } from '@/worker/generation'
 
 const createProfile = (): IProfile => ({
   id: 'test-profile',
@@ -583,6 +588,70 @@ describe('subscription DNS, endpoints and chained strategies', () => {
     vi.mocked(ReadFile).mockReset()
   })
 
+  it('generates the same document for browser and worker, including exceptions, service DNS and mixins', async () => {
+    const profile = createProfile()
+    const nodes = [socks('hk'), socks('backup')]
+    subscriptions([{ id: 'fixture', nodes }])
+    mockNodeGroups.push({
+      id: 'group',
+      mode: 'filter',
+      include: 'hk',
+      exclude: '',
+      subscription_ids: [],
+      max_nodes: 1,
+      source_scope: 'all',
+      pinned_members: [
+        { subscription_id: 'fixture', node_id: 'fixture-1', last_known_tag: 'backup' },
+      ],
+    } as unknown as App.NodeGroup)
+    profile.outbounds = [
+      ...profile.outbounds,
+      strategy('region', [{ id: 'group', type: 'NodeGroup', tag: 'group' }]),
+    ]
+    profile.route.rules.unshift({
+      ...DefaultRouteRule(),
+      enable: true,
+      type: 'domain',
+      payload: 'service.example',
+      outbound: 'region',
+      service_dns_server_id: 'Remote-DNS',
+    })
+    profile.mixin.config = 'log: {level: warn}'
+    vi.stubGlobal('AsyncFunction', Object.getPrototypeOf(async () => {}).constructor)
+    const expected = await generateConfigDocument(profile, async (c) => c).finally(() =>
+      vi.unstubAllGlobals(),
+    )
+    const input = {
+      profile,
+      branch: 'main',
+      groups: mockNodeGroups,
+      subscriptions: mockSubscribes,
+      rulesets: [],
+      caches: { 'fixture.json': JSON.stringify(nodes) },
+    }
+    const actual = await generateForWorker(input)
+    expect(actual).toMatchObject(expected)
+    expect(actual.dependencies).toEqual(['fixture'])
+    expect(actual.catalog.nodes.some(([name]) => name === 'backup')).toBe(true)
+    if (existsSync('dist/taskworker/generation.mjs')) {
+      const compiled = execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+        import {generateForWorker} from './dist/taskworker/generation.mjs'
+        import {readFileSync} from 'node:fs'
+        process.stdout.write(JSON.stringify(await generateForWorker(JSON.parse(readFileSync(0,'utf8')))))
+      `,
+        ],
+        { input: JSON.stringify(input) },
+      )
+      expect(JSON.parse(compiled.toString())).toEqual(actual)
+    }
+    profile.script.code = 'custom()'
+    await expect(generateForWorker(input)).rejects.toThrow('WebUI')
+  })
   it('retains subscription identity through renamed nodes, duplicate tags and pre-proxy variants', async () => {
     const profile = createProfile()
     profile.outbounds = [
@@ -616,13 +685,20 @@ describe('subscription DNS, endpoints and chained strategies', () => {
     selected.include = 'keep'
     profile.outbounds = [selected, strategy('other', [subMember('b')])]
     subscriptions([
-      { id: 'a', nodes: [socks('shared'), socks('keep', '192.0.2.1')],
-        options: { preferOutboundDns: true, outboundDns: ['9.9.9.9'] } },
+      {
+        id: 'a',
+        nodes: [socks('shared'), socks('keep', '192.0.2.1')],
+        options: { preferOutboundDns: true, outboundDns: ['9.9.9.9'] },
+      },
       { id: 'b', nodes: [socks('shared')] },
     ])
     const config = await generateConfig(profile, configOptions)
-    expect(config.outbounds.find((node: Recordable) => node.tag === 'other').outbounds).toEqual(['shared'])
-    expect(config.dns.servers.some((server: Recordable) => server.tag.startsWith('sub:a:'))).toBe(false)
+    expect(config.outbounds.find((node: Recordable) => node.tag === 'other').outbounds).toEqual([
+      'shared',
+    ])
+    expect(config.dns.servers.some((server: Recordable) => server.tag.startsWith('sub:a:'))).toBe(
+      false,
+    )
   })
 
   it('retains a source-editor route to a generated subscription leaf and the injected DNS resolver', async () => {
@@ -900,6 +976,26 @@ describe('subscription DNS, endpoints and chained strategies', () => {
     await expect(generateConfig(profile, configOptions)).rejects.toThrow('cycle')
     profile.outbounds[2]!.pre_proxy = 'deleted'
     await expect(generateConfig(profile, configOptions)).rejects.toThrow('deleted')
+  })
+
+  it('blocks distinct Tailscale endpoints sharing a state directory across subscriptions', async () => {
+    const profile = createProfile()
+    const ids = ['one', 'two']
+    profile.outbounds = ids.map((id) => strategy(id, [subMember(id)]))
+    subscriptions(
+      ids.map((id) => ({
+        id,
+        nodes: [
+          {
+            type: 'tailscale',
+            tag: 'tail-' + id,
+            _gui_kind: 'endpoint',
+            state_directory: id === 'one' ? './state/' : 'state',
+          },
+        ],
+      })),
+    )
+    await expect(generateConfig(profile, configOptions)).rejects.toThrow(/share a state directory/)
   })
 
   it('supports endpoint detours and rejects shared stateful endpoint instances', async () => {
