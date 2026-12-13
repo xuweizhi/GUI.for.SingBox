@@ -489,6 +489,73 @@ describe('configuration store transaction regressions', () => {
     expect(store.subscribes[0]!.name).toBe('Edited during download')
     expect(disk.get(s.path)).toBe('[]')
   })
+  it('skips identical saves, commits renames, and preserves ordered runtime changes', async () => {
+    const profiles = useProfilesStore()
+    const base = profiles.getProfileTemplate('Base')
+    profiles.profiles = [base]
+    const emit = vi.spyOn(eventBus, 'emit')
+    try {
+      const { log, ...rest } = base
+      await profiles.editProfile(base.id, { ...rest, log })
+      expect(writeFile).not.toHaveBeenCalled()
+      expect(emit).not.toHaveBeenCalled()
+
+      const renamed = { ...base, name: 'Renamed' }
+      await profiles.editProfile(base.id, renamed)
+      expect(writeFile).toHaveBeenCalledOnce()
+      expect(parse(writeFile.mock.calls[0]![1])[0].name).toBe('Renamed')
+      expect(emit).toHaveBeenCalledWith('profileChange', { id: base.id, metadataOnly: true })
+      const changed = { ...renamed, outbounds: [...renamed.outbounds].reverse() }
+      await profiles.editProfile(base.id, changed)
+      expect(emit).toHaveBeenLastCalledWith('profileChange', { id: base.id, metadataOnly: false })
+      expect(writeFile).toHaveBeenCalledTimes(2)
+    } finally {
+      emit.mockRestore()
+    }
+  })
+  it.each([
+    ['', '', true],
+    ['{"log":{"level":"info"}}', 'log: {level: info}', true],
+    ['{"log":{"level":"info"}}', 'log: {level: warn}', false],
+    ['{}', 'invalid: [', false],
+  ] as const)('compares mixin format changes from %j to %j', async (from, to, metadataOnly) => {
+    const profiles = useProfilesStore()
+    const base = profiles.getProfileTemplate('Base')
+    base.mixin = { ...base.mixin, format: 'json', config: from }
+    profiles.profiles = [base]
+    const emit = vi.spyOn(eventBus, 'emit')
+    try {
+      const mixin = { ...base.mixin, format: 'yaml' as const, config: to }
+      await profiles.editProfile(base.id, { ...base, mixin })
+      expect(parse(writeFile.mock.calls[0]![1])[0].mixin).toEqual(mixin)
+      expect(emit).toHaveBeenCalledExactlyOnceWith('profileChange', { id: base.id, metadataOnly })
+    } finally {
+      emit.mockRestore()
+    }
+  })
+  it('only notifies affected profiles on reload and never publishes a failed rename', async () => {
+    const profiles = useProfilesStore()
+    const active = profiles.getProfileTemplate('Active')
+    const other = profiles.getProfileTemplate('Other')
+    profiles.profiles = [active, other]
+    const emit = vi.spyOn(eventBus, 'emit')
+    try {
+      writeFile.mockRejectedValueOnce(new Error('conflict'))
+      await expect(profiles.editProfile(active.id, { ...active, name: 'New' })).rejects.toThrow(
+        'conflict',
+      )
+      expect(profiles.getProfileById(active.id)?.name).toBe('Active')
+      expect(emit).not.toHaveBeenCalled()
+      vi.mocked(ReadFile).mockResolvedValueOnce(JSON.stringify([{ ...other, name: 'New' }, active]))
+      await profiles.reloadFromDisk({ emitChanges: true })
+      expect(emit).toHaveBeenCalledExactlyOnceWith('profileChange', {
+        id: other.id,
+        metadataOnly: true,
+      })
+    } finally {
+      emit.mockRestore()
+    }
+  })
   it('stale profiles in a second client cannot overwrite a successful addition', async () => {
     const { default: sha256 } = await import('crypto-js/sha256')
     vi.mocked(FileExists).mockResolvedValue(true)

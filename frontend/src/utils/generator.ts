@@ -1222,7 +1222,7 @@ export const generateConfig = async (
   if (enableScriptProcessing && !options.resources) {
     const fn = new window.AsyncFunction(
       'config',
-      `${originalProfile.script.code}; return await onGenerate(config)`,
+      `${originalProfile.script.code}\n; return await onGenerate(config)`,
     )
     try {
       config = await fn(config)

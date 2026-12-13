@@ -1,6 +1,7 @@
 import sha256 from 'crypto-js/sha256'
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
+import { parse } from 'yaml'
 
 import { FileExists, ReadFile, WriteFile } from '@/bridge'
 import { ProfilesFilePath } from '@/constant/app'
@@ -23,6 +24,43 @@ import { withConfigMutation, parseResourceList } from '@/utils/configPersistence
 
 import { useAppSettingsStore } from './appSettings'
 import { useResourceVersions } from './resourceVersions'
+
+// Editors and YAML round trips can reorder object keys. Preserve the order
+// of arrays such as rules and outbounds.
+const stableJSON = (input: unknown) =>
+  JSON.stringify(input, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value,
+  )
+
+const profileChange = (previous?: App.Profile, next?: App.Profile) => {
+  if (!previous || !next) return 'content'
+  const before = stableJSON(previous)
+  if (before === stableJSON(next)) return 'none'
+
+  // The editor can convert a mixin between YAML and JSON. Ignore the format
+  // only if the parsed values agree. Persist the user's chosen format.
+  const candidate = { ...next, name: previous.name, preset: previous.preset }
+  if (previous.mixin && next.mixin && previous.mixin.format !== next.mixin.format) {
+    const { format, config } = previous.mixin
+    try {
+      if (
+        config !== next.mixin.config &&
+        stableJSON(parse(config)) !== stableJSON(parse(next.mixin.config))
+      )
+        return 'content'
+    } catch {
+      return 'content'
+    }
+    candidate.mixin = { ...next.mixin, format, config }
+  }
+  return before === stableJSON(candidate) ? 'metadata' : 'content'
+}
 
 export const useProfilesStore = defineStore('profiles', () => {
   const appSettingsStore = useAppSettingsStore()
@@ -61,10 +99,18 @@ export const useProfilesStore = defineStore('profiles', () => {
       const content = await ReadFile(ProfilesFilePath)
       const parsed = parseResourceList<App.Profile>(content)
       if (!Array.isArray(parsed)) throw new Error('Profiles file must contain an array')
-      const changed = new Set([...profiles.value, ...parsed].map((profile) => profile.id))
+      const previous = profiles.value
       profiles.value = parsed
       revision = sha256(content).toString()
-      if (options.emitChanges) changed.forEach((id) => eventBus.emit('profileChange', { id }))
+      if (options.emitChanges) {
+        const before = new Map(previous.map((profile) => [profile.id, profile]))
+        const after = new Map(parsed.map((profile) => [profile.id, profile]))
+        for (const id of new Set([...before.keys(), ...after.keys()])) {
+          const change = profileChange(before.get(id), after.get(id))
+          if (change !== 'none')
+            eventBus.emit('profileChange', { id, metadataOnly: change === 'metadata' })
+        }
+      }
     })
 
   const addProfile = (p: App.Profile) =>
@@ -88,10 +134,12 @@ export const useProfilesStore = defineStore('profiles', () => {
     withConfigMutation(async () => {
       const idx = profiles.value.findIndex((v) => v.id === id)
       if (idx === -1) return
+      const change = profileChange(profiles.value[idx], p)
+      if (change === 'none') return
       const next = profiles.value.map((profile, index) => (index === idx ? p : profile))
       await writeProfiles(next)
       profiles.value.splice(idx, 1, p)
-      eventBus.emit('profileChange', { id })
+      eventBus.emit('profileChange', { id, metadataOnly: change === 'metadata' })
     })
 
   const getProfileById = (id: string) => profiles.value.find((v) => v.id === id)

@@ -65,9 +65,10 @@ export const ApplyCoreCandidate = (
   operation: string,
   profile: string,
   catalog: unknown,
+  automatic = false,
 ) =>
-  invokeBridge<{ pid: number; state: 'applied' | 'restored' }>('ApplyCoreCandidate', [
-    { expected, operation, profile, catalog },
+  invokeBridge<{ pid: number; state: 'applied' | 'restored' | 'unchanged' }>('ApplyCoreCandidate', [
+    { expected, operation, profile, catalog, automatic },
   ])
 
 export const CoreStartTime = () => invokeBridge<number>('CoreStartTime', [])

@@ -163,13 +163,55 @@ func TestApplyCoreTransaction(t *testing.T) {
 		if err := atomicWriteFile(resolvePath(headlessCoreConfigFilePath+".staged-"+operation), data, 0600); err != nil {
 			t.Fatal(err)
 		}
-		return coreApplyRequest{snapshot(), operation, catalog(data), "test"}
+		return coreApplyRequest{Expected: snapshot(), Operation: operation, Catalog: catalog(data), Profile: "test", Automatic: true}
+	}
+	if err := os.Remove(resolvePath(nodeIdentityPath)); err != nil {
+		t.Fatal(err)
+	}
+	same := request("old", "0-0-0-1")
+	unchanged, err := a.applyCandidate(same)
+	if err != nil || unchanged.State != "unchanged" || unchanged.PID != pid || snapshot() != same.Expected {
+		t.Fatalf("same automatic candidate interrupted the running core: %+v %v", unchanged, err)
+	}
+	if again, err := a.applyCandidate(same); err != nil || again != unchanged {
+		t.Fatal("unchanged operation was not idempotent")
+	}
+	if data, err := os.ReadFile(resolvePath(nodeIdentityPath)); err != nil || string(data) != string(catalog(old)) {
+		t.Fatal("unchanged core did not receive the latest catalog")
+	}
+	if err := checkCoreRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	manual := request("old", "0-0-0-2")
+	manual.Automatic = false
+	forced, err := a.applyCandidate(manual)
+	if err != nil || forced.State != "applied" || forced.PID == pid {
+		t.Fatalf("manual restart skipped: %+v %v", forced, err)
+	}
+	pid = forced.PID
+	// A config written to disk behind the manager's back is not yet active.
+	if err := installRuntime(config("external"), catalog(config("external"))); err != nil {
+		t.Fatal(err)
+	}
+	external := snapshot()
+	if a.coreInputsUnchanged(external) {
+		t.Fatal("on-disk config mistaken for launched config")
+	}
+	if err := installRuntime(old, catalog(old)); err != nil {
+		t.Fatal(err)
+	}
+	changedEnv := launch
+	changedEnv.Env = map[string]string{"TEST_ENV": "changed"}
+	different := snapshot()
+	different.Runtime = changedEnv.digest()
+	if a.coreInputsUnchanged(different) {
+		t.Fatal("changed launch settings were ignored")
 	}
 	invalid := request("invalid", "1-1-1-1")
 	if _, err := a.applyCandidate(invalid); err == nil || snapshot().PID != pid {
 		t.Fatal("invalid candidate stopped core")
 	}
-	stale := request("stale", "2-2-2-2")
+	stale := request("old", "2-2-2-2")
 	stale.Expected.Started++
 	if _, err := a.applyCandidate(stale); err == nil || snapshot().PID != pid {
 		t.Fatal("stale request stopped core")

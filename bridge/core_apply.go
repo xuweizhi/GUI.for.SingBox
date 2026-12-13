@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -34,6 +35,7 @@ type coreApplyRequest struct {
 	Operation string            `json:"operation"`
 	Catalog   json.RawMessage   `json:"catalog"`
 	Profile   string            `json:"profile"`
+	Automatic bool              `json:"automatic,omitempty"`
 }
 type coreApplyResult struct {
 	State string `json:"state"`
@@ -426,14 +428,27 @@ func (a *App) applyLocked(req coreApplyRequest, config []byte) (coreApplyResult,
 	if check, err := a.applySnapshot(); err != nil || check != snap {
 		return empty, errors.New("core or sources changed before stop")
 	}
-	tx := coreSwitch{a.stopOwnedCore, a.launchReady, launch}
-	r := &applyRecord{Previous: snap, Config: previous, Catalog: oldCatalog}
-	result, err := tx.run(r, config, req.Catalog)
-	if err == nil {
-		a.lastOperation = req.Operation
-		a.lastApply = result
+	var result coreApplyResult
+	if req.Automatic && bytes.Equal(previous, config) && a.coreInputsUnchanged(snap) {
+		// Node identities and subscription versions can change independently
+		// of the bytes consumed by sing-box. Keep the catalog in sync.
+		if !bytes.Equal(oldCatalog, req.Catalog) {
+			if err := atomicWriteFile(resolvePath(nodeIdentityPath), req.Catalog, 0600); err != nil {
+				return empty, err
+			}
+		}
+		result = coreApplyResult{State: "unchanged", PID: snap.PID}
+	} else {
+		tx := coreSwitch{a.stopOwnedCore, a.launchReady, launch}
+		r := &applyRecord{Previous: snap, Config: previous, Catalog: oldCatalog}
+		result, err = tx.run(r, config, req.Catalog)
+		if err != nil {
+			return result, err
+		}
 	}
-	return result, err
+	a.lastOperation = req.Operation
+	a.lastApply = result
+	return result, nil
 }
 
 // Called before auto-start. A surviving verified process always takes priority.

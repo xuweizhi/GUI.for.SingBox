@@ -39,6 +39,7 @@ func (a *App) rememberCore(handle *os.Process) {
 	}
 	a.coreProcess = handle
 	a.coreStartTime = 0
+	a.coreInputs = coreInputs{}
 	if handle != nil {
 		if p, err := process.NewProcess(int32(handle.Pid)); err == nil {
 			a.coreStartTime, _ = p.CreateTime()

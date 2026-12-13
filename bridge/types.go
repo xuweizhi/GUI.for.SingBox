@@ -20,6 +20,7 @@ type App struct {
 	lastApply     coreApplyResult
 	coreStartTime int64
 	coreProcess   *os.Process // Protected by coreStartMu; independent of exec.Cmd.Wait.
+	coreInputs    coreInputs  // Protected by coreStartMu, unknown for adopted processes.
 	workerOnce    sync.Once
 	startupOnce   sync.Once
 	opsOnce       sync.Once

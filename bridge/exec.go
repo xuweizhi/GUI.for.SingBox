@@ -138,6 +138,10 @@ func (a *App) ExecBackground(path string, args []string, outEvent string, endEve
 		cmd.Stderr = cmd.Stdout
 	}
 
+	var inputs coreInputs
+	if lockedCoreStart {
+		inputs = snapshotCoreInputs(coreLaunch{path, args, options.Env}, cmd.Dir)
+	}
 	if err := cmd.Start(); err != nil {
 		return FlagResult{false, err.Error()}
 	}
@@ -153,6 +157,7 @@ func (a *App) ExecBackground(path string, args []string, outEvent string, endEve
 		}
 		owned = handle
 		a.rememberCore(handle)
+		a.coreInputs = inputs
 	}
 
 	if pidPath != "" {

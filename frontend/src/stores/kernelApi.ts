@@ -311,6 +311,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
   let pendingAtDisconnect = false
   const coreStateLoading = ref(true)
   let processGeneration = 0
+  let applyingCandidate = false
   let sessionRevision = 0
   let refreshRevision = 0
   type StartedCore = { pid: number; generation: number; exited: () => boolean }
@@ -400,9 +401,9 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       undefined,
       async (end) => {
         stopped = true
-        if (generation !== processGeneration) return
+        if (generation !== processGeneration || applyingCandidate) return
         const logs = await ReadCoreLog().catch((err) => String(err))
-        if (generation !== processGeneration) return
+        if (generation !== processGeneration || applyingCandidate) return
         logsStore.hydrateKernelLogs(logs)
         end && logsStore.recordKernelLog(end)
         await onCoreStopped(generation)
@@ -686,11 +687,23 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     assertCoreIdle()
     await doStopCore()
   }
-  const restartCore = async (
+  const restartCore = (
     cleanupTask?: () => Promise<any>,
     keepRuntimeProfile = false,
     maintenance = false,
-  ) => {
+  ) => applyCore({ cleanupTask, keepRuntimeProfile, maintenance })
+
+  const applyCore = async ({
+    cleanupTask,
+    keepRuntimeProfile = false,
+    maintenance = false,
+    automatic = false,
+  }: {
+    cleanupTask?: () => Promise<any>
+    keepRuntimeProfile?: boolean
+    maintenance?: boolean
+    automatic?: boolean
+  }) => {
     assertCoreIdle()
     restarting.value = true
     const session = sessionRevision
@@ -723,7 +736,9 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
           throw new Error('Core or configuration changed during validation')
         if (snapshot) {
           if (!candidate.catalog) throw new Error('Missing candidate catalog')
-          ++processGeneration
+          // The server owns the transition. Keep the current process's exit
+          // callback valid if the candidate leaves the process in place.
+          applyingCandidate = true
           ++refreshRevision
           const operation = candidate.path.slice(CoreConfigStagedFilePath.length + 1)
           const result = await ApplyCoreCandidate(
@@ -731,13 +746,25 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
             operation,
             candidate.catalog.profileId,
             candidate.catalog,
-          ).catch(async (error) => {
-            if (session === sessionRevision) await reconcileCore()
-            throw error
-          })
+            automatic,
+          )
+            .finally(() => {
+              applyingCandidate = false
+            })
+            .catch(async (error) => {
+              if (session === sessionRevision) await reconcileCore()
+              throw error
+            })
           if (session !== sessionRevision) return
-          destroyWebsocket()
           runtimeProfile = undefined
+          if (result.state === 'unchanged') {
+            await refreshConfig()
+            if (session === sessionRevision && candidate.version === configurationVersion())
+              needRestart.value = false
+            return
+          }
+          ++processGeneration
+          destroyWebsocket()
           await attachCore(result.pid)
           if (result.state === 'restored') {
             markPending()
@@ -797,10 +824,22 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     }
   }
 
-  eventBus.on('profileChange', ({ id }) => {
-    if (running.value && id === appSettingsStore.app.kernel.profile) {
-      needRestart.value = true
-    }
+  eventBus.on('profileChange', ({ id, metadataOnly }) => {
+    if (!running.value || id !== appSettingsStore.app.kernel.profile) return
+    // Generation plugins can use profile metadata in the configuration.
+    if (
+      metadataOnly &&
+      !pluginsStore.plugins?.some(
+        (plugin) =>
+          !plugin.disabled &&
+          plugin.triggers.some(
+            (trigger) =>
+              trigger === PluginTrigger.OnGenerate || trigger === PluginTrigger.OnBeforeCoreStart,
+          ),
+      )
+    )
+      return
+    needRestart.value = true
   })
 
   eventBus.on('nodeGroupChange', ({ id }) => {
@@ -917,7 +956,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
         )
         return
       }
-      void restartCore().catch((error) => logsStore.recordKernelLog(String(error)))
+      void applyCore({ automatic: true }).catch((error) => logsStore.recordKernelLog(String(error)))
     }
   })
 

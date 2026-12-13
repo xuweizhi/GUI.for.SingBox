@@ -93,6 +93,19 @@ describe('generateConfig dns servers', () => {
     vi.mocked(ReadFile).mockReset()
   })
 
+  it('keeps the same generated config after a trailing script comment', async () => {
+    const profile = createProfile()
+    vi.stubGlobal('AsyncFunction', Object.getPrototypeOf(async () => {}).constructor)
+    try {
+      const before = await generateConfigDocument(profile, async (config) => config)
+      profile.script.code += '\n// Keep the existing configuration'
+      const after = await generateConfigDocument(profile, async (config) => config)
+      expect(after).toEqual(before)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('omits domain resolvers for IP-based dns servers', async () => {
     const config = await generateConfig(createProfile(), {
       enableStableConfigCompat: false,

@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   autoRestart: false,
   handlers: new Map<string, (value: any) => void>(),
   groups: [] as App.NodeGroup[],
+  plugins: [] as { disabled: boolean; triggers: string[] }[],
   apply: vi.fn(),
   check: vi.fn(),
   start: vi.fn(),
@@ -67,6 +68,7 @@ vi.mock('@/stores', () => ({
     recordKernelLog: vi.fn(),
   }),
   usePluginsStore: () => ({
+    plugins: mocks.plugins,
     onBeforeCoreStartTrigger: mocks.beforeStart,
     onBeforeCoreStopTrigger: vi.fn().mockResolvedValue(undefined),
     onCoreStoppedTrigger: mocks.stoppedHook,
@@ -87,9 +89,10 @@ vi.mock('@/utils', () => ({
   replaceFileWithRollback: mocks.replace,
 }))
 
-import { getConfigs, initWebsocket } from '@/api/kernel'
+import { destroyWebsocket, getConfigs, initWebsocket } from '@/api/kernel'
 import { CoreApplySnapshot, FileExists, FindOwnedCore, StopOwnedCore, ReadFile } from '@/bridge'
 import { CoreConfigStagedFilePath } from '@/constant/kernel'
+import { PluginTrigger } from '@/enums/app'
 import { useKernelApiStore } from '@/stores/kernelApi'
 import { sleep } from '@/utils'
 import { makeNodeCatalog, subscriptionNodeKey } from '@/utils/nodePreferences'
@@ -101,6 +104,7 @@ describe('kernel staged configuration integration', () => {
     mocks.autoRestart = false
     mocks.handlers.clear()
     mocks.groups.splice(0)
+    mocks.plugins.splice(0)
     vi.mocked(getConfigs)
       .mockReset()
       .mockResolvedValue({ mode: 'rule' } as any)
@@ -171,6 +175,67 @@ describe('kernel staged configuration integration', () => {
     },
   )
 
+  it.each([true, false])(
+    'ignores a rename without losing pending edits (auto=%s)',
+    async (auto) => {
+      mocks.autoRestart = auto
+      const store = useKernelApiStore()
+      store.running = true
+      store.pid = 123
+      const rename = () =>
+        mocks.handlers.get('profileChange')!({ id: 'profile', metadataOnly: true })
+      rename()
+      await nextTick()
+      expect(store.needRestart).toBe(false)
+      expect(CoreApplySnapshot).not.toHaveBeenCalled()
+      await store.syncSubscriptionApplication({ batch: 'a', state: 'pending', reason: 'manual' })
+      await nextTick()
+      rename()
+      await nextTick()
+      expect(store.needRestart).toBe(true)
+      expect(CoreApplySnapshot).not.toHaveBeenCalled()
+    },
+  )
+  it.each([PluginTrigger.OnGenerate, PluginTrigger.OnBeforeCoreStart])(
+    'keeps renames pending when an enabled %s plugin can consume the name',
+    (trigger) => {
+      mocks.plugins.push({ disabled: true, triggers: [trigger] })
+      const store = useKernelApiStore()
+      store.running = true
+      const rename = () =>
+        mocks.handlers.get('profileChange')!({ id: 'profile', metadataOnly: true })
+      rename()
+      expect(store.needRestart).toBe(false)
+      mocks.plugins[0]!.disabled = false
+      rename()
+      expect(store.needRestart).toBe(true)
+    },
+  )
+  it.each([true, false])(
+    'keeps a matching process attached and preserves concurrent edits (modified=%s)',
+    async (modified) => {
+      mocks.autoRestart = true
+      const store = useKernelApiStore()
+      store.running = true
+      store.pid = 123
+      mocks.generate.mockResolvedValueOnce(makeNodeCatalog('{}', 'profile', new Map()))
+      mocks.apply.mockImplementationOnce(async () => {
+        if (modified) mocks.profile.name = 'Updated while applying'
+        return { state: 'unchanged', pid: 123 }
+      })
+      mocks.handlers.get('profileChange')!({ id: 'profile' })
+      await vi.waitFor(() => {
+        expect(mocks.apply).toHaveBeenCalledOnce()
+        expect(store.restarting).toBe(false)
+      })
+      expect(mocks.apply.mock.calls[0]![4]).toBe(true)
+      expect(store.pid).toBe(123)
+      expect(store.needRestart).toBe(modified)
+      expect(StopOwnedCore).not.toHaveBeenCalled()
+      expect(destroyWebsocket).not.toHaveBeenCalled()
+      expect(initWebsocket).not.toHaveBeenCalled()
+    },
+  )
   it('review: a profile edit still restarts after a no-op save-only task', async () => {
     mocks.autoRestart = true
     const store = useKernelApiStore()
@@ -356,6 +421,7 @@ describe('kernel staged configuration integration', () => {
     })
     await store.restartCore()
     expect(mocks.check).toHaveBeenCalledBefore(mocks.apply)
+    expect(mocks.apply.mock.calls[0]![4]).toBe(false)
     expect(StopOwnedCore).not.toHaveBeenCalled()
     expect(store.pid).toBe(234)
     expect(mocks.generate).toHaveBeenCalledOnce()
