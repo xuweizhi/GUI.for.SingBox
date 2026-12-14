@@ -8,15 +8,15 @@ import {
   Download,
   HttpGet,
   FileExists,
-  MoveFile,
+  FileSHA256,
   RemoveFile,
 } from '@/bridge'
-import { RulesetHubFilePath, RulesetsFilePath } from '@/constant/app'
+import { ProfilesFilePath, RulesetHubFilePath, RulesetsFilePath } from '@/constant/app'
 import { EmptyRuleSet } from '@/constant/kernel'
-import { RulesetFormat } from '@/enums/kernel'
+import { RulesetFormat, RulesetType, RuleType } from '@/enums/kernel'
 import {
   asyncPool,
-  sampleID,
+  deepClone,
   stringifyNoFolding,
   eventBus,
   ignoredError,
@@ -24,19 +24,25 @@ import {
   migrateRulesets,
   omitArray,
 } from '@/utils'
+import { withConfigMutation, parseResourceList } from '@/utils/configPersistence'
+
+import { useProfilesStore } from './profiles'
 import {
-  persistConfigFiles,
-  withConfigMutation,
-  parseResourceList,
-} from '@/utils/configPersistence'
+  readOptionalText,
+  revisionOf,
+  useResourceVersions,
+  type ResourceSource,
+} from './resourceVersions'
 
 export const useRulesetsStore = defineStore('rulesets', () => {
+  const resources = useResourceVersions()
   const rulesets = ref<App.RuleSet[]>([])
   const rulesetHub = ref<App.RulesetHub>({ geosite: '', geoip: '', list: [] })
 
   const setupRulesets = async () => {
-    const data = await ignoredError(ReadFile, RulesetsFilePath)
+    const data = await readOptionalText(RulesetsFilePath)
     rulesets.value = parseResourceList(data)
+    resources.track(RulesetsFilePath, data)
 
     await migrateRulesets(rulesets.value, saveRulesets)
 
@@ -51,22 +57,22 @@ export const useRulesetsStore = defineStore('rulesets', () => {
     }
   }
 
-  const writeRulesets = () => {
-    const r = omitArray(rulesets.value, ['updating'])
-    return WriteFile(RulesetsFilePath, stringifyNoFolding(r))
-  }
-
-  const saveRulesets = () => withConfigMutation(writeRulesets)
+  const metadata = (items: App.RuleSet[]) => ({
+    path: RulesetsFilePath,
+    content: stringifyNoFolding(omitArray(items, ['updating'])),
+  })
+  const saveRulesets = () =>
+    withConfigMutation(() => resources.saveResource(metadata(rulesets.value)))
 
   const reloadFromDisk = (options: { emitChanges?: boolean } = {}) =>
     withConfigMutation(async () => {
-      const parsed = parseResourceList<App.RuleSet>(await ReadFile(RulesetsFilePath))
-      if (!Array.isArray(parsed)) throw new Error('Rulesets file must contain an array')
-      rulesets.value = parsed
+      const data = await readOptionalText(RulesetsFilePath)
+      rulesets.value = parseResourceList(data)
+      resources.track(RulesetsFilePath, data)
       if (options.emitChanges) eventBus.emit('rulesetsChange', undefined)
     })
 
-  const persistLocalRuleset = async (rule: App.RuleSet, content: string) => {
+  const persistLocalRuleset = async (rule: App.RuleSet, content: string, revision?: string) => {
     if (rule.format !== RulesetFormat.Source) throw new Error('Only source rulesets can be edited')
     let data: { version: number; rules: Record<string, unknown>[] }
     try {
@@ -96,19 +102,25 @@ export const useRulesetsStore = defineStore('rulesets', () => {
     const nextRule = { ...rule, count, updateTime: Date.now() }
     const next = [...rulesets.value]
     next.splice(index < 0 ? next.length : index, index < 0 ? 0 : 1, nextRule)
-    await persistConfigFiles([
-      { path: rule.path, content },
-      { path: RulesetsFilePath, content: stringifyNoFolding(omitArray(next, ['updating'])) },
-    ])
+    await resources.saveResource(metadata(next), {
+      path: rule.path,
+      content,
+      revision: revision ?? revisionOf(await readOptionalText(rule.path)),
+    })
     rulesets.value = next
     eventBus.emit('rulesetChange', { id: rule.id })
   }
 
-  const saveLocalRuleset = (id: string, content: string) =>
+  const saveLocalRuleset = (
+    id: string,
+    content: string,
+    opened?: { path: string; revision: string },
+  ) =>
     withConfigMutation(async () => {
       const rule = getRulesetById(id)
       if (!rule) throw new Error(`${id} Not Found`)
-      await persistLocalRuleset(rule, content)
+      if (opened && opened.path !== rule.path) throw new Error('Ruleset changed during editing')
+      await persistLocalRuleset(rule, content, opened?.revision)
     })
 
   const appendRules = (id: 'direct' | 'reject' | 'proxy', payloads: Recordable[]) =>
@@ -125,28 +137,19 @@ export const useRulesetsStore = defineStore('rulesets', () => {
         count: 0,
         disabled: false,
       }
-      const data = (await FileExists(rule.path))
-        ? JSON.parse(await ReadFile(rule.path))
-        : { version: 1, rules: [] }
+      const raw = await readOptionalText(rule.path)
+      const data = raw === undefined ? { version: 1, rules: [] } : JSON.parse(raw)
       if (!Array.isArray(data.rules)) throw new Error('Not a valid ruleset data')
-      const findMutableRule = (predicate: (entry: Recordable) => boolean) =>
-        data.rules.find(
+      const getOrCreateRule = (field: string) => {
+        // Restrict in-place changes to standalone rules of the exact same kind.
+        const existing = data.rules.find(
           (entry: Recordable) =>
             entry &&
             typeof entry === 'object' &&
             !Array.isArray(entry) &&
-            entry.type !== 'logical' &&
-            !entry.invert &&
-            predicate(entry),
+            Object.keys(entry).length === 1 &&
+            Object.hasOwn(entry, field),
         )
-      const getOrCreateRule = (kind: 'network' | 'process') => {
-        const existing =
-          kind === 'process'
-            ? findMutableRule(
-                (entry) =>
-                  !entry.domain && !entry.domain_suffix && !entry.ip_cidr && !entry.domain_keyword,
-              )
-            : findMutableRule((entry) => !entry.process_path && !entry.process_name)
         if (existing) return existing
         const created: Recordable = {}
         data.rules.push(created)
@@ -155,59 +158,74 @@ export const useRulesetsStore = defineStore('rulesets', () => {
       for (const payload of payloads) {
         for (const key of ['domain', 'ip_cidr', 'domain_suffix']) {
           if (payload[key]) {
-            const target = getOrCreateRule('network')
+            const target = getOrCreateRule(key)
             target[key] = [...new Set([target[key] ?? [], payload[key]].flat())]
           }
         }
         if (payload.process_path) {
-          const target = getOrCreateRule('process')
+          const target = getOrCreateRule('process_path')
           target.process_path = [...new Set([target.process_path ?? [], payload.process_path].flat())]
         }
       }
-      await persistLocalRuleset(rule, JSON.stringify(data, null, 2))
+      await persistLocalRuleset(rule, JSON.stringify(data, null, 2), revisionOf(raw))
     })
 
   const addRuleset = (r: App.RuleSet) =>
     withConfigMutation(async () => {
-      rulesets.value.push(r)
-      try {
-        await writeRulesets()
-      } catch (error) {
-        const idx = rulesets.value.indexOf(r)
-        if (idx !== -1) {
-          rulesets.value.splice(idx, 1)
-        }
-        throw error
-      }
+      const next = [...rulesets.value, r]
+      await resources.saveResource(metadata(next))
+      rulesets.value = next
     })
 
   const deleteRuleset = (id: string) =>
     withConfigMutation(async () => {
-      const idx = rulesets.value.findIndex((v) => v.id === id)
-      if (idx === -1) return
-      const backup = rulesets.value.splice(idx, 1)[0]!
-      try {
-        await writeRulesets()
-      } catch (error) {
-        rulesets.value.splice(idx, 0, backup)
-        throw error
+      if (!getRulesetById(id)) return
+      const next = rulesets.value.filter((item) => item.id !== id)
+      const profiles = useProfilesStore()
+      const affected: string[] = []
+      const updated = profiles.profiles.map((profile) => {
+        const removed = new Set(
+          profile.route.rule_set
+            .filter(
+              (item) => item.type === RulesetType.Local && item.path === id && !item.native_path,
+            )
+            .map((item) => item.id),
+        )
+        if (!removed.size) return profile
+        affected.push(profile.id)
+        const copy = deepClone(profile)
+        copy.route.rule_set = copy.route.rule_set.filter((item) => !removed.has(item.id))
+        for (const rule of [...copy.route.rules, ...copy.dns.rules]) {
+          if (rule.type !== RuleType.RuleSet) continue
+          rule.payload = rule.payload
+            .split(',')
+            .filter((key) => !removed.has(key.trim()))
+            .join(',')
+          if (!rule.payload) rule.enable = false
+        }
+        return copy
+      })
+      // Check the profile revision even if this page sees no references.
+      const file = metadata(next)
+      if (affected.length) {
+        await profiles.writeProfiles(updated, [file])
+        profiles.profiles = updated
+      } else {
+        await resources.write(file.path, file.content, {
+          [ProfilesFilePath]: profiles.getRevision(),
+        })
       }
-
+      rulesets.value = next
+      for (const profileId of affected) eventBus.emit('profileChange', { id: profileId })
       eventBus.emit('rulesetChange', { id })
     })
 
   const editRuleset = (id: string, r: App.RuleSet) =>
     withConfigMutation(async () => {
-      const idx = rulesets.value.findIndex((v) => v.id === id)
-      if (idx === -1) return
-      const backup = rulesets.value.splice(idx, 1, r)[0]!
-      try {
-        await writeRulesets()
-      } catch (error) {
-        rulesets.value.splice(idx, 1, backup)
-        throw error
-      }
-
+      if (!getRulesetById(id)) throw new Error('Ruleset not found')
+      const next = rulesets.value.map((item) => (item.id === id ? r : item))
+      await resources.saveResource(metadata(next))
+      rulesets.value = next
       eventBus.emit('rulesetChange', { id })
     })
 
@@ -218,10 +236,19 @@ export const useRulesetsStore = defineStore('rulesets', () => {
     if (rule.updating) throw new Error(rule.name + ' is already updating')
     rule.updating = true
     const snapshot = { ...rule }
-    const temp = snapshot.path + '.update-' + sampleID()
+    const stage = Array.from(crypto.getRandomValues(new Uint8Array(32)), (n) =>
+      n.toString(16).padStart(2, '0'),
+    ).join('')
+    const temp = snapshot.path + '.update-' + stage
     let staged = false
     let source: string | undefined
     try {
+      const revision =
+        snapshot.format === RulesetFormat.Binary
+          ? (await FileExists(snapshot.path))
+            ? await FileSHA256(snapshot.path)
+            : 'missing'
+          : revisionOf(await readOptionalText(snapshot.path))
       if (snapshot.format === RulesetFormat.Source && snapshot.type === 'Http') {
         const { body } = await HttpGet(snapshot.url)
         source = typeof body === 'string' ? body : JSON.stringify(body)
@@ -246,8 +273,18 @@ export const useRulesetsStore = defineStore('rulesets', () => {
         ) {
           throw new Error('Ruleset changed during update')
         }
+        if (
+          rule.format === RulesetFormat.Binary &&
+          rule.type === 'File' &&
+          rule.url === rule.path
+        ) {
+          // An empty or unreadable file is an error even when there's nothing to copy.
+          await ReadFile(rule.path, { Mode: 'Binary', Range: '0-0' })
+        }
         let count = rule.count
-        const files: { path: string; content: string }[] = []
+        let file: ResourceSource | undefined
+        if (staged)
+          file = { path: rule.path, content: '', revision, stage, digest: await FileSHA256(temp) }
         if (rule.format === RulesetFormat.Source) {
           let write = rule.type !== 'Manual' && rule.url !== rule.path
           if (rule.type === 'File') source = await ReadFile(rule.url)
@@ -266,30 +303,13 @@ export const useRulesetsStore = defineStore('rulesets', () => {
               ),
             0,
           )
-          if (write) files.push({ path: rule.path, content: JSON.stringify(data, null, 2) })
+          if (write) file = { path: rule.path, content: JSON.stringify(data, null, 2), revision }
         }
         const updateTime = Date.now()
         const next = rulesets.value.map((item) =>
           item === rule ? { ...item, count, updateTime } : item,
         )
-        files.push({
-          path: RulesetsFilePath,
-          content: stringifyNoFolding(omitArray(next, ['updating'])),
-        })
-        const backup = temp + '.bak'
-        const hadFile = staged && (await FileExists(rule.path))
-        if (hadFile) await MoveFile(rule.path, backup)
-        try {
-          if (staged) await MoveFile(temp, rule.path)
-          await persistConfigFiles(files)
-        } catch (error) {
-          if (staged) {
-            if (hadFile) await MoveFile(backup, rule.path)
-            else await RemoveFile(rule.path).catch(() => undefined)
-          }
-          throw error
-        }
-        if (hadFile) await RemoveFile(backup).catch(console.warn)
+        await resources.saveResource(metadata(next), file)
         Object.assign(rule, { count, updateTime })
         eventBus.emit('rulesetChange', { id })
       })

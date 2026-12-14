@@ -4,7 +4,6 @@ import { ref, watch, onScopeDispose } from 'vue'
 
 import {
   EventsOn,
-  ReadFile,
   WriteFile,
   Notify,
   GetScheduledTaskWorkerLogs,
@@ -28,8 +27,11 @@ import {
 } from '@/stores'
 import { eventBus, ignoredError, stringifyNoFolding } from '@/utils'
 import { parseResourceList, withConfigMutation } from '@/utils/configPersistence'
+import { EditConflict, equal } from '@/utils/mergeEdits'
 
 import type { ScheduledTaskWorkerLogRecord, ScheduledTaskWorkerStatus } from '@/bridge'
+
+import { readOptionalText, revisionOf } from './resourceVersions'
 
 type ScheduledTaskLog = {
   id: string
@@ -41,7 +43,8 @@ type ScheduledTaskLog = {
 
 export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
   const scheduledtasks = ref<App.ScheduledTask[]>([])
-  const cronJobsMap: Recordable<Cron> = {}
+  let loaded: string | undefined
+  const cronJobsMap: Recordable<Cron> = Object.create(null)
   const appSettingsStore = useAppSettingsStore()
   const workerStatus = ref<ScheduledTaskWorkerStatus>({
     available: false,
@@ -73,7 +76,13 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
   const isPureSubscription = (id: string) => {
     const subscribesStore = useSubscribesStore()
     const subscribe = subscribesStore.getSubscribeById(id)
-    if (!subscribe) return true
+    if (
+      !subscribe ||
+      subscribe.disabled ||
+      subscribe.type === 'File' ||
+      subscribe.type === 'Manual'
+    )
+      return true
 
     const proxyMode =
       subscribe.requestProxyMode === RequestProxyMode.Global
@@ -140,9 +149,16 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
             nextRun = job.nextRun()?.getTime()
             if (!occurrence || localRuns.has(task.id)) return
             try {
-              if (await ClaimLocalTask(task.id, task.cron, occurrence)) {
-                if (!disposed && cronJobsMap[task.id] === job)
-                  await runScheduledTaskLocallyOnce(task.id)
+              const claimed = await ClaimLocalTask(task.id, task.cron, occurrence)
+              if (
+                claimed &&
+                claimed.id === task.id &&
+                claimed.cron === task.cron &&
+                !claimed.disabled &&
+                !disposed &&
+                cronJobsMap[task.id] === job
+              ) {
+                await runScheduledTaskLocallyOnce(claimed)
               }
             } catch (error) {
               console.warn('Scheduled task failed:', error)
@@ -169,7 +185,11 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
       try {
         await Promise.allSettled(localRuns.values())
         if (!isCurrent()) return
-        if (reloadWorker) await ReloadScheduledTaskWorker()
+        if (reloadWorker) {
+          await appSettingsStore.flushSettings?.()
+          if (!isCurrent()) return
+          await ReloadScheduledTaskWorker()
+        }
         if (!isCurrent()) return
         const status = await GetScheduledTaskWorkerStatus()
         if (!isCurrent()) return
@@ -283,7 +303,7 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
           if (record.id) {
             const task = getScheduledTaskById(record.id)
             if (task) {
-              task.lastTime = record.startTime
+              task.lastTime = Math.max(task.lastTime || 0, record.startTime)
               if (task.notification) {
                 const successes = record.result.filter((item) => item.ok).length
                 const failures = record.result.length - successes
@@ -320,9 +340,10 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
   const setupScheduledTasks = async () => {
     const activeSession = ++session
     disposed = false
-    const data = await ignoredError(ReadFile, ScheduledTasksFilePath)
+    const data = await readOptionalText(ScheduledTasksFilePath)
     if (activeSession !== session) return
     if (data !== undefined) scheduledtasks.value = parseResourceList(data)
+    loaded = data
 
     bindScheduledTaskLogEvent()
     await hydrateWorkerLogs()
@@ -331,14 +352,16 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
     await reconcileOwnership()
   }
 
-  const runScheduledTaskLocally = async (id: string): Promise<ScheduledTaskLog | undefined> => {
-    const task = getScheduledTaskById(id)
-    if (!task) return
+  const runScheduledTaskLocally = async (
+    task: App.ScheduledTask,
+  ): Promise<ScheduledTaskLog | undefined> => {
+    const row = getScheduledTaskById(task.id)
+    if (!row || task.disabled) return
 
     const activeSession = session
-    const previousLastTime = task.lastTime
+    const previousLastTime = row.lastTime
     const startTime = Date.now()
-    task.lastTime = startTime
+    row.lastTime = startTime
     let recorded = false
 
     try {
@@ -369,7 +392,7 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
       return log
     } catch (error) {
       if (!recorded) {
-        task.lastTime = previousLastTime
+        if (row.lastTime === startTime) row.lastTime = previousLastTime
       }
       throw error
     }
@@ -385,13 +408,22 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
       return logs.find((log) => log.id === id)
     }
 
-    return runScheduledTaskLocallyOnce(id)
+    if (loaded !== undefined) {
+      const active = session
+      const raw = await readOptionalText(ScheduledTasksFilePath)
+      if (disposed || session !== active) return
+      const saved = parseResourceList<App.ScheduledTask>(raw).find((item) => item.id === id)
+      if (!saved || saved.disabled) throw new EditConflict()
+      return runScheduledTaskLocallyOnce(saved)
+    }
+    return runScheduledTaskLocallyOnce(task)
   }
 
-  const runScheduledTaskLocallyOnce = (id: string) => {
+  const runScheduledTaskLocallyOnce = (task: App.ScheduledTask) => {
+    const { id } = task
     const running = localRuns.get(id)
     if (running) return running
-    const result = runScheduledTaskLocally(id).finally(() => {
+    const result = runScheduledTaskLocally(task).finally(() => {
       if (localRuns.get(id) === result) localRuns.delete(id)
     })
     localRuns.set(id, result)
@@ -485,10 +517,43 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
     }
   }
 
+  const definitions = (tasks: App.ScheduledTask[]) =>
+    tasks.map((item) => ({
+      ...item,
+      lastTime: 0,
+      notification: !!item.notification,
+      disabled: !!item.disabled,
+      script: item.script ?? '',
+      rulesets: item.rulesets ?? [],
+      subscriptions: item.subscriptions ?? [],
+      plugins: item.plugins ?? [],
+    }))
+  // The worker updates lastTime and serializes missing defaults. Accept only
+  // that change and preserve the latest timestamp on a compare-and-write.
+  const persistTasks = async (next: App.ScheduledTask[]) => {
+    const active = session
+    const raw = await readOptionalText(ScheduledTasksFilePath)
+    const saved = parseResourceList<App.ScheduledTask>(raw)
+    if (
+      active !== session ||
+      (raw !== loaded && !equal(definitions(saved), definitions(parseResourceList(loaded))))
+    ) {
+      throw new EditConflict()
+    }
+    const last = new Map(saved.map((item) => [item.id, item.lastTime]))
+    const updated = next.map((item) => ({
+      ...item,
+      lastTime: Math.max(item.lastTime || 0, last.get(item.id) || 0),
+    }))
+    const content = stringifyNoFolding(updated)
+    await WriteFile(ScheduledTasksFilePath, content, { ExpectedSHA256: revisionOf(raw) })
+    if (active !== session) throw new EditConflict()
+    loaded = content
+    scheduledtasks.value = updated
+  }
+
   const saveScheduledTasks = async () => {
-    await withConfigMutation(() =>
-      WriteFile(ScheduledTasksFilePath, stringifyNoFolding(scheduledtasks.value)),
-    )
+    await withConfigMutation(() => persistTasks(scheduledtasks.value))
     await reconcileOwnership()
   }
 
@@ -496,11 +561,7 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
     change: (tasks: App.ScheduledTask[]) => App.ScheduledTask[],
     reloadWorker = true,
   ) => {
-    await withConfigMutation(async () => {
-      const next = change(scheduledtasks.value)
-      await WriteFile(ScheduledTasksFilePath, stringifyNoFolding(next))
-      scheduledtasks.value = next
-    })
+    await withConfigMutation(() => persistTasks(change(scheduledtasks.value)))
     if (reloadWorker)
       await reconcileOwnership().catch((error) =>
         console.warn('Failed to refresh scheduled task ownership:', error),
@@ -569,6 +630,7 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
     failedMetadataLogs.clear()
     retries.clear()
     scheduledtasks.value = []
+    loaded = undefined
     seenLogs.clear()
     ownLogs.clear()
     metadataRetry = undefined
@@ -578,6 +640,7 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
   return {
     scheduledtasks,
     workerStatus,
+    isHandledByWorker,
     setupScheduledTasks,
     stopSession,
     saveScheduledTasks,

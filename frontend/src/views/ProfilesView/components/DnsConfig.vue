@@ -79,7 +79,7 @@ defineExpose({ handleAdd })
       <DnsServersConfig
         ref="serversConfigRef"
         v-model="model.servers"
-        :route-rules="profile.route.rules"
+        :profile="profile"
         :outbound-options="outboundOptions"
         :servers-options="serversOptions"
       />

@@ -7,6 +7,7 @@ export const CoreApplySnapshot = Bridge.CoreApplySnapshot
 export const ApplyCoreCandidate = Bridge.ApplyCoreCandidate
 
 interface ExecOptions {
+  Candidate?: { operation: string; catalog: unknown; revisions: Record<string, string> }
   PidFile?: string
   LogFile?: string
   Env?: Record<string, any>
@@ -18,6 +19,7 @@ interface ExecOptions {
 
 const mergeExecOptions = (options: ExecOptions) => {
   const mergedExecOpts = {
+    Candidate: options.Candidate,
     PidFile: options.PidFile ?? '',
     LogFile: options.LogFile ?? '',
     Env: options.Env ?? options.env ?? {},

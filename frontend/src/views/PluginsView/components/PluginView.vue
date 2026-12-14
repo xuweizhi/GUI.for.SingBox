@@ -2,10 +2,11 @@
 import { ref, inject, h } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { ReadFile, WriteFile } from '@/bridge'
+import { ReadFile } from '@/bridge'
 import { PluginTriggerEvent } from '@/enums/app'
 import { useFormDraft } from '@/hooks/useFormDraft'
 import { usePluginsStore } from '@/stores'
+import { revisionOf } from '@/stores/resourceVersions'
 import { deepClone, message } from '@/utils'
 
 import Button from '@/components/Button/index.vue'
@@ -22,6 +23,7 @@ const plugin = ref<App.Plugin>()
 const metadata = ref<Record<string, any>>()
 const code = ref('')
 const ready = ref(false)
+let revision: string
 const loadError = ref('')
 
 const { t } = useI18n()
@@ -35,8 +37,7 @@ const handleSave = async () => {
   if (!plugin.value || !ready.value || loading.value) return
   loading.value = true
   try {
-    await WriteFile(plugin.value.path, code.value)
-    await pluginsStore.reloadPlugin(plugin.value, code.value, false)
+    await pluginsStore.savePluginSource(plugin.value, code.value, revision)
     await handleSubmit()
   } catch (error: any) {
     message.error(error)
@@ -82,7 +83,8 @@ const initPluginCode = async (p: App.Plugin) => {
   loadError.value = ''
   ready.value = false
   try {
-    code.value = pluginsStore.getPluginCodefromCache(p.id) ?? (await ReadFile(p.path))
+    code.value = await ReadFile(p.path)
+    revision = revisionOf(code.value)
     ready.value = true
     resetBaseline()
   } catch (error: any) {

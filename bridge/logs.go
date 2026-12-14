@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"log"
@@ -16,9 +17,11 @@ import (
 const (
 	defaultLogRetentionDays = 14
 	logsDirectory           = "logs"
+	coreLogRotateBytes      = 64 << 20
 )
 
 var managedLogPattern = regexp.MustCompile(`^(app|core|taskworker|scheduledtasks)-\d{4}-\d{2}-\d{2}\.log$`)
+var coreLogArchivePattern = regexp.MustCompile(`^core-\d{4}-\d{2}-\d{2}\.log\.\d+(\.gz)?$`)
 var regexpCoreLogName = regexp.MustCompile(`^core-\d{4}-\d{2}-\d{2}\.log$`)
 
 type dailyLogWriter struct {
@@ -113,17 +116,31 @@ func cleanupExpiredLogs(retentionDays int, now time.Time) error {
 	active := activeCoreLogPath()
 	cutoff := beginningOfDay(now).AddDate(0, 0, -retentionDays)
 	for _, entry := range entries {
-		if entry.IsDir() || !managedLogPattern.MatchString(entry.Name()) {
+		if !entry.Type().IsRegular() || (!managedLogPattern.MatchString(entry.Name()) && !coreLogArchivePattern.MatchString(entry.Name())) {
 			continue
 		}
-		datePart := entry.Name()[len(entry.Name())-len("2006-01-02.log") : len(entry.Name())-len(".log")]
+		prefix, _, _ := strings.Cut(entry.Name(), ".log")
+		datePart := prefix[len(prefix)-len("2006-01-02"):]
 		day, err := time.ParseInLocation("2006-01-02", datePart, time.Local)
 		if err != nil || !day.Before(cutoff) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		if path == active {
+		if path == active || entry.Type()&os.ModeSymlink != 0 {
 			continue
+		}
+		if regexpCoreLogName.MatchString(entry.Name()) || coreLogArchivePattern.MatchString(entry.Name()) {
+			// The inherited append descriptor may have been writing for days.
+			info, err := entry.Info()
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
+				continue
+			}
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
@@ -210,7 +227,7 @@ func secureManagedLogs() error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !managedLogPattern.MatchString(entry.Name()) {
+		if !entry.Type().IsRegular() || (!managedLogPattern.MatchString(entry.Name()) && !coreLogArchivePattern.MatchString(entry.Name())) {
 			continue
 		}
 		if err := os.Chmod(filepath.Join(directory, entry.Name()), 0o600); err != nil {
@@ -228,4 +245,58 @@ func configureAppLogging() {
 	writer := &dailyLogWriter{category: "app"}
 	log.SetOutput(io.MultiWriter(os.Stderr, writer))
 	log.Printf("Logging to %s with retentionDays=%s", logFilePath("app", time.Now()), strconv.Itoa(retentionDays))
+}
+
+const (
+	logReadBlock = 64 << 10
+	maxLogRecord = 256 << 10
+)
+
+// Read newest first and stop as soon as the consumer has enough records.
+// Keep a partial line across blocks. Skip oversized records in their entirety,
+// including any suffix that happens to look like another JSON object.
+func readLastLogLines(path string, visit func([]byte) bool) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return err
+	}
+	remaining := info.Size()
+	buf := make([]byte, logReadBlock+maxLogRecord)
+	carry := 0
+	skip := false
+	for remaining > 0 {
+		n := int(min(int64(logReadBlock), remaining))
+		remaining -= int64(n)
+		start := logReadBlock - n
+		if _, err := file.ReadAt(buf[start:logReadBlock], remaining); err != nil {
+			return err
+		}
+		block := buf[start : logReadBlock+carry]
+		for {
+			i := bytes.LastIndexByte(block, '\n')
+			if i < 0 {
+				break
+			}
+			line := block[i+1:]
+			if !skip && len(line) <= maxLogRecord && !visit(bytes.TrimSpace(line)) {
+				return nil
+			}
+			block = block[:i]
+			skip = false
+		}
+		skip = skip || len(block) > maxLogRecord
+		carry = 0
+		if !skip {
+			carry = copy(buf[logReadBlock:], block)
+		}
+	}
+	if carry > 0 {
+		visit(bytes.TrimSpace(buf[logReadBlock : logReadBlock+carry]))
+	}
+	return nil
 }

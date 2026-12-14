@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-import { NodeGroupsFilePath, SubscribesFilePath } from '@/constant/app'
+import { NodeGroupsFilePath, ProfilesFilePath, SubscribesFilePath } from '@/constant/app'
 import { DefaultNodeGroup } from '@/constant/nodeGroup'
 import { withConfigMutation, parseResourceList } from '@/utils/configPersistence'
 import { eventBus } from '@/utils/eventBus'
@@ -247,9 +247,12 @@ export const useNodeGroupsStore = defineStore('nodeGroups', () => {
       const content = stringifyNoFolding(groups)
       if (removedReferences)
         await profilesStore.writeProfiles(profiles, [{ path: NodeGroupsFilePath, content }])
-      else await resources.write(NodeGroupsFilePath, content)
+      else
+        await resources.write(NodeGroupsFilePath, content, {
+          [ProfilesFilePath]: profilesStore.getRevision(),
+        })
       nodeGroups.value = groups
-      profilesStore.profiles = profiles
+      if (removedReferences) profilesStore.profiles = profiles
       new Set(dependencies.map((dependency) => dependency.profileId)).forEach((profileId) =>
         eventBus.emit('profileChange', { id: profileId }),
       )

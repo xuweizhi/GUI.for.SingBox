@@ -2,7 +2,7 @@
 import { computed, onActivated, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { useWebuiAuthStore } from '@/stores'
+import { useWebuiAuthStore, useAppSettingsStore } from '@/stores'
 import { formatBytes, message } from '@/utils'
 import { withConfigMutation } from '@/utils/configPersistence'
 
@@ -28,6 +28,7 @@ type BusyAction =
 
 const { t } = useI18n()
 const auth = useWebuiAuthStore()
+const settings = useAppSettingsStore()
 const busyAction = ref<BusyAction>('')
 const busy = computed(() => busyAction.value !== '')
 const auto = ref(false)
@@ -63,6 +64,7 @@ const run = async (action: BusyAction, operation: () => Promise<void>) => {
   if (busy.value) return
   busyAction.value = action
   try {
+    if (action === 'export' || action === 'upload') await settings.flushSettings()
     await operation()
   } catch (error) {
     message.error(error)
@@ -130,6 +132,7 @@ const restore = async () => {
   if (!selected.value || busy.value) return false
   busyAction.value = 'restore'
   try {
+    await settings.flushSettings()
     await withConfigMutation(() => request('restore', { method: 'POST', body: selected.value }))
     window.location.reload()
   } catch (error) {

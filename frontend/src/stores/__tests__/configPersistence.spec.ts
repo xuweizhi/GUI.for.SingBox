@@ -98,10 +98,16 @@ const subscription = (id: string): Subscription => ({
 
 import { parse } from 'yaml'
 
-import { SubscribesFilePath, ProfilesFilePath, NodeGroupsFilePath } from '@/constant/app'
+import {
+  SubscribesFilePath,
+  ProfilesFilePath,
+  NodeGroupsFilePath,
+  RulesetsFilePath,
+} from '@/constant/app'
 import { DefaultNodeGroup } from '@/constant/nodeGroup'
 import { useNodeGroupsStore } from '@/stores/nodeGroups'
 import { revisionOf, useResourceVersions } from '@/stores/resourceVersions'
+import { useRulesetsStore } from '@/stores/rulesets'
 import { eventBus } from '@/utils/eventBus'
 describe('configuration store transaction regressions', () => {
   beforeEach(() => {
@@ -131,6 +137,35 @@ describe('configuration store transaction regressions', () => {
     const store = useSubscribesStore()
     return { profiles, store }
   }
+  it('checks for concurrent references even when the deleting page saw none', async () => {
+    const { store, profiles } = init()
+    profiles.profiles = []
+    const groups = useNodeGroupsStore()
+    const rules = useRulesetsStore()
+    groups.nodeGroups = [{ ...DefaultNodeGroup(), id: 'g', name: 'G' }]
+    store.subscribes = [subscription('s')]
+    rules.rulesets = [{ id: 'r' } as App.RuleSet]
+    const versions = useResourceVersions()
+    versions.track(NodeGroupsFilePath, 'groups')
+    writeFile.mockRejectedValue(new Error('changed'))
+    await expect(store.deleteSubscribe('s')).rejects.toThrow('changed')
+    await expect(groups.deleteNodeGroup('g')).rejects.toThrow('changed')
+    await expect(rules.deleteRuleset('r')).rejects.toThrow('changed')
+    expect(writeFile.mock.calls.map(([path]) => path)).toEqual([
+      SubscribesFilePath,
+      NodeGroupsFilePath,
+      RulesetsFilePath,
+    ])
+    for (const [, , options] of writeFile.mock.calls)
+      expect(options.ExpectedRevisions[ProfilesFilePath]).toBe('missing')
+    expect(writeFile.mock.calls[0]![2].ExpectedRevisions[NodeGroupsFilePath]).toBe(
+      revisionOf('groups'),
+    )
+    expect(store.subscribes).toHaveLength(1)
+    expect(groups.nodeGroups).toHaveLength(1)
+    expect(rules.rulesets).toHaveLength(1)
+  })
+
   it('add failure restores persisted metadata without changing profile references', async () => {
     const { profiles, store } = init()
     const disk = new Map<string, string>()

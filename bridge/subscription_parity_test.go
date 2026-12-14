@@ -3,6 +3,7 @@ package bridge
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -332,4 +333,19 @@ func TestClashDNSFormsAndEndpointReferences(t *testing.T) {
 	if config.DNS.Servers[0]["endpoint"] != "P-ts" {
 		t.Fatal(config.DNS.Servers)
 	}
+}
+
+func (w *scheduledTaskWorkerSupervisor) runAllSubscriptionsTask() ([]scheduledTaskWorkerResultItem, error) {
+	return w.runGoTask(scheduledTaskConfig{Type: "update::all::subscription"})
+}
+
+func (w *scheduledTaskWorkerSupervisor) updateSubscriptionByID(id string, settings backendNetworkSettings) (string, error) {
+	items, _, err := w.refreshSubscriptions(scheduledTaskConfig{Type: "update::subscription", Subscriptions: []string{id}}, &settings)
+	if err != nil {
+		return "", err
+	}
+	if !items[0].OK {
+		return "", fmt.Errorf("%s", items[0].Result)
+	}
+	return items[0].Result, nil
 }

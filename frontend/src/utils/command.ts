@@ -22,6 +22,8 @@ import {
 } from '@/stores'
 import { handleChangeMode, message, reloadApp, restartApp } from '@/utils'
 
+import { reportUpdates } from './batchFeedback'
+
 type Command = {
   label: string
   cmd: string
@@ -236,7 +238,7 @@ export const getCommands = () => {
         {
           label: 'common.updateAll',
           cmd: 'Update Subscriptions',
-          handler: subscriptionsStore.updateSubscribes,
+          handler: async () => reportUpdates(await subscriptionsStore.updateSubscribes()),
         },
       ],
     },
@@ -247,7 +249,7 @@ export const getCommands = () => {
         {
           label: 'common.updateAll',
           cmd: 'Update Rulesets',
-          handler: rulesetsStore.updateRulesets,
+          handler: async () => reportUpdates(await rulesetsStore.updateRulesets()),
         },
       ],
     },
@@ -258,7 +260,7 @@ export const getCommands = () => {
         {
           label: 'common.updateAll',
           cmd: 'Update Plugins',
-          handler: pluginsStore.updatePlugins,
+          handler: async () => reportUpdates(await pluginsStore.updatePlugins()),
         },
       ],
     },

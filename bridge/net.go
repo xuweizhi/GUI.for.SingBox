@@ -18,6 +18,28 @@ import (
 	"time"
 )
 
+const (
+	maxTextResponseBytes = 32 << 20
+	maxEventBytes        = 10 << 20
+)
+
+// Always bound the decoded reader. Content-Length may be absent or refer to
+// compressed bytes. Return no partial subscription or rule-set on overflow.
+func readTextResponse(resp *http.Response, limit int64) HTTPResult {
+	if limit <= 0 || limit > maxTextResponseBytes {
+		limit = maxTextResponseBytes
+	}
+	var text strings.Builder
+	n, err := io.Copy(&text, io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return HTTPResult{false, resp.StatusCode, resp.Header, err.Error()}
+	}
+	if n > limit {
+		return HTTPResult{false, http.StatusRequestEntityTooLarge, resp.Header, fmt.Sprintf("response exceeds %d bytes", limit)}
+	}
+	return HTTPResult{true, resp.StatusCode, resp.Header, text.String()}
+}
+
 func (a *App) Requests(method string, url string, headers map[string]string, body string, options RequestOptions) HTTPResult {
 	return a.requestsWithContext(context.Background(), method, url, headers, body, options)
 }
@@ -60,11 +82,7 @@ func (a *App) requestsWithContext(parentCtx context.Context, method string, url 
 		return HTTPResult{false, 500, nil, err.Error()}
 	}
 	defer resp.Body.Close()
-	if !isSuccessfulHTTPStatus(resp.StatusCode) {
-		return failedHTTPResponse(resp)
-	}
-
-	if options.Stream != "" && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+	if options.Stream != "" && isSuccessfulHTTPStatus(resp.StatusCode) && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		a.EventsEmit(options.Stream, map[string]any{
 			"type":    "response",
 			"status":  resp.StatusCode,
@@ -72,22 +90,22 @@ func (a *App) requestsWithContext(parentCtx context.Context, method string, url 
 		})
 
 		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+		scanner.Buffer(make([]byte, 0, 64*1024), maxEventBytes)
 
 		firstLine := true
 		eventName := ""
-		dataLines := []string{}
+		var eventData strings.Builder
 		lastID := ""
 		var retry *int
 
 		dispatch := func() {
 			defer func() {
 				eventName = ""
-				dataLines = nil
+				eventData.Reset()
 				retry = nil
 			}()
 
-			if len(dataLines) == 0 {
+			if eventData.Len() == 0 {
 				return
 			}
 
@@ -98,7 +116,7 @@ func (a *App) requestsWithContext(parentCtx context.Context, method string, url 
 			payload := map[string]any{
 				"type":  "message",
 				"event": eventName,
-				"data":  strings.Join(dataLines, "\n"),
+				"data":  strings.TrimSuffix(eventData.String(), "\n"),
 			}
 			if lastID != "" {
 				payload["id"] = lastID
@@ -136,7 +154,13 @@ func (a *App) requestsWithContext(parentCtx context.Context, method string, url 
 			case "event":
 				eventName = value
 			case "data":
-				dataLines = append(dataLines, value)
+				if eventData.Len()+len(value)+1 > maxEventBytes {
+					const message = "event stream record too large"
+					a.EventsEmit(options.Stream, map[string]any{"type": "error", "error": message})
+					return HTTPResult{false, http.StatusRequestEntityTooLarge, resp.Header, message}
+				}
+				eventData.WriteString(value)
+				eventData.WriteByte('\n')
 			case "id":
 				if !strings.Contains(value, "\x00") {
 					lastID = value
@@ -167,13 +191,11 @@ func (a *App) requestsWithContext(parentCtx context.Context, method string, url 
 		bodyTimeout = time.AfterFunc(requestTimeout(options.Timeout), cancel)
 		defer bodyTimeout.Stop()
 	}
-
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return HTTPResult{false, 500, nil, err.Error()}
+	if !isSuccessfulHTTPStatus(resp.StatusCode) {
+		return failedHTTPResponse(resp)
 	}
 
-	return HTTPResult{true, resp.StatusCode, resp.Header, string(b)}
+	return readTextResponse(resp, options.MaxResponseBytes)
 }
 
 func (a *App) TcpPing(address string, options NetOptions) FlagResult {
@@ -218,7 +240,10 @@ func (a *App) TcpRequest(address string, payload string, options NetOptions) Fla
 		}
 	}
 
-	resp, err := io.ReadAll(conn)
+	resp, err := io.ReadAll(io.LimitReader(conn, maxTextResponseBytes+1))
+	if len(resp) > maxTextResponseBytes {
+		return FlagResult{false, "TCP response too large"}
+	}
 	if err != nil {
 		if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() || len(resp) == 0 {
 			return FlagResult{false, err.Error()}
@@ -420,12 +445,7 @@ func (a *App) Upload(method string, url string, path string, headers map[string]
 		return HTTPResult{false, 500, nil, err.Error()}
 	}
 
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return HTTPResult{false, 500, nil, err.Error()}
-	}
-
-	return HTTPResult{true, resp.StatusCode, resp.Header, string(b)}
+	return readTextResponse(resp, options.MaxResponseBytes)
 }
 
 func isSuccessfulHTTPStatus(status int) bool {

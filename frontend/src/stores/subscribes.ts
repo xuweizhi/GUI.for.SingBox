@@ -9,7 +9,12 @@ import {
 } from '@/bridge/browser/go/bridge/App'
 
 import { ReadFile, Requests, GetSystemProxy } from '@/bridge'
-import { DefaultSubscribeScript, SubscribesFilePath, NodeGroupsFilePath } from '@/constant/app'
+import {
+  DefaultSubscribeScript,
+  SubscribesFilePath,
+  NodeGroupsFilePath,
+  ProfilesFilePath,
+} from '@/constant/app'
 import { DefaultExcludeProtocols } from '@/constant/kernel'
 import { PluginTriggerEvent, RequestMethod, RequestProxyMode } from '@/enums/app'
 import {
@@ -52,6 +57,7 @@ import {
 import {
   extractSubscriptionConfig,
   validateSubscriptionEntries,
+  validateSubscriptionChanges,
   prefixSubscriptionReferences,
   processedSubscriptionPath,
 } from '@/utils/subscriptionConfig'
@@ -131,13 +137,17 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     customProxy: string,
     explicitRequestProxyMode?: App.RequestProxyMode,
   ) => {
+    const appSettingsStore = useAppSettingsStore()
+    const mode =
+      requestProxyMode === RequestProxyMode.Global
+        ? appSettingsStore.app.requestProxyMode
+        : requestProxyMode
     const proxy = await GetRequestProxy(
-      requestProxyMode === RequestProxyMode.Global ? undefined : requestProxyMode,
+      mode,
       requestProxyMode === RequestProxyMode.Global ? undefined : customProxy,
     )
     if (proxy || explicitRequestProxyMode) return proxy
 
-    const appSettingsStore = useAppSettingsStore()
     if (
       requestProxyMode !== RequestProxyMode.System ||
       appSettingsStore.app.requestProxyMode !== RequestProxyMode.Kernel
@@ -241,6 +251,11 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       const files = [{ path: SubscribesFilePath, content }]
       const deps: Record<string, string> = {}
       if (nodeContent !== undefined) {
+        validateSubscriptionChanges(
+          [],
+          extractSubscriptionConfig(JSON.parse(nodeContent)).outbounds,
+          s.importedDns,
+        )
         files.push({ path: s.path, content: nodeContent })
         deps[s.path] = 'missing'
       }
@@ -294,14 +309,19 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         groupChanges.push(group.id)
         return { ...group, members, subscription_ids, pinned_members, excluded_members }
       })
-      if (changed.size || groupChanges.length)
-        await profilesStore.writeProfiles(profiles, [
-          { path: SubscribesFilePath, content },
-          ...(groupChanges.length
-            ? [{ path: NodeGroupsFilePath, content: stringifyNoFolding(groups) }]
-            : []),
-        ])
-      else await resources.write(SubscribesFilePath, content)
+      const groupVersion = { [NodeGroupsFilePath]: resources.versions[NodeGroupsFilePath]! }
+      const files = [
+        { path: SubscribesFilePath, content },
+        ...(groupChanges.length
+          ? [{ path: NodeGroupsFilePath, content: stringifyNoFolding(groups) }]
+          : []),
+      ]
+      if (changed.size) await profilesStore.writeProfiles(profiles, files, groupVersion)
+      else
+        await resources.persist(files, {
+          ...groupVersion,
+          [ProfilesFilePath]: profilesStore.getRevision(),
+        })
       if (groupChanges.length) groupsStore.nodeGroups = groups
       groupChanges.forEach((id) => eventBus.emit('nodeGroupChange', { id }))
       subscribes.value.splice(idx, 1)
@@ -349,6 +369,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
           ? extractSubscriptionConfig(JSON.parse(nodeChanges.snapshot.raw!)).outbounds
           : []
         const after = extractSubscriptionConfig(JSON.parse(nodeChanges.content)).outbounds
+        validateSubscriptionChanges(before, after, s.importedDns)
         s = {
           ...s,
           lastDiff: diffSubscription(
@@ -448,6 +469,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         autoTransformBody: false,
         options: {
           Insecure: options.inSecure ?? s.inSecure,
+          MaxResponseBytes: 16 << 20,
           Proxy: await resolveSubscribeRequestProxy(
             requestProxyMode,
             options.customProxy ?? s.customProxy,
@@ -571,6 +593,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
 
     validateSubscriptionEntries(_proxies)
     Object.assign(s, subscription)
+    validateSubscriptionChanges(previousOutbounds, _proxies, s.importedDns)
     s.proxies = reconcileSubscriptionProxyIds(
       preScriptMetadata,
       preScriptOutbounds,

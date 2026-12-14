@@ -66,9 +66,10 @@ export const ApplyCoreCandidate = (
   profile: string,
   catalog: unknown,
   automatic = false,
+  revisions?: Record<string, string>,
 ) =>
   invokeBridge<{ pid: number; state: 'applied' | 'restored' | 'unchanged' }>('ApplyCoreCandidate', [
-    { expected, operation, profile, catalog, automatic },
+    { expected, operation, profile, catalog, automatic, revisions },
   ])
 
 export const CoreStartTime = () => invokeBridge<number>('CoreStartTime', [])
@@ -99,7 +100,12 @@ export const ReadDir = (arg1: string) => flagResult('ReadDir', [arg1])
 export const ReadFile = (arg1: string, arg2: Record<string, any>) =>
   flagResult('ReadFile', [arg1, arg2])
 export const ClaimLocalTask = (id: string, spec: string, occurrence: number) =>
-  invokeBridge<boolean>('ClaimLocalTask', [id, spec, occurrence])
+  invokeBridge<App.ScheduledTask | null>('ClaimLocalTaskSnapshot', [id, spec, occurrence])
+export const PreviewScheduledTask = (task: App.ScheduledTask, saved: boolean) =>
+  invokeBridge<{ backend: boolean; zone: string; times: number[]; reason?: string }>(
+    'PreviewScheduledTask',
+    [task, saved],
+  )
 export const RecordScheduledTaskLog = (arg1: string) => flagResult('RecordScheduledTaskLog', [arg1])
 type SubscriptionUsageReport = Pick<
   App.Subscription,
@@ -122,6 +128,8 @@ export const UpdateSubscriptionSettings = (
 ) => invokeBridge<void>('UpdateSubscriptionSettings', [id, changes])
 export const ReloadScheduledTaskWorker = () => flagResult('ReloadScheduledTaskWorker')
 export const RemoveFile = (arg1: string) => flagResult('RemoveFile', [arg1])
+export const ReleaseResourceCache = (path: string, digest: string, localSource: string) =>
+  invokeBridge<void>('ReleaseResourceCache', [path, digest, localSource])
 export const Requests = (
   arg1: string,
   arg2: string,
@@ -186,9 +194,13 @@ export const ListWebSessions = () => invokeBridge<WebSession[]>('ListWebSessions
 export const RevokeWebSession = (id: string) => invokeBridge<WebSession[]>('RevokeWebSession', [id])
 export const RevokeOtherWebSessions = () => invokeBridge<WebSession[]>('RevokeOtherWebSessions')
 export const GetRuntimeStatus = () =>
-  invokeBridge<{ running: boolean; worker: boolean; recovery: boolean; recoveredUpgrade: boolean }>(
-    'GetRuntimeStatus',
-  )
+  invokeBridge<{
+    running: boolean
+    worker: boolean
+    scheduler: boolean
+    recovery: boolean
+    recoveredUpgrade: boolean
+  }>('GetRuntimeStatus')
 export type Operation = {
   id: string
   kind: 'nodeProbe' | 'scheduledSubscription' | 'coreUpgrade'

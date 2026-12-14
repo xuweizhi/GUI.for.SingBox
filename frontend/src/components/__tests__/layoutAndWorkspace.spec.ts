@@ -307,7 +307,7 @@ describe('layout and workspace interactions', () => {
     const wrapper = mount(RulesetForm, {
       props: { id: 'r', isUpdate: true },
       global: {
-        provide: { cancel },
+        provide: { cancel, submit: vi.fn() },
         stubs: {
           Radio: true,
           Input: true,
@@ -522,6 +522,7 @@ describe('layout and workspace interactions', () => {
         stubs: {
           Icon: true,
           AppearancePopover: true,
+          Dropdown: { template: '<div><slot/></div>' },
           OperationsDrawer: true,
           RouterView: true,
           RouterLink: {

@@ -18,6 +18,7 @@ export const RestartApp = Bridge.RestartApp
 export const GetEnv = (): Promise<App.AppEnv> => Bridge.GetEnv()
 
 export const ClaimLocalTask = Bridge.ClaimLocalTask
+export const PreviewScheduledTask = Bridge.PreviewScheduledTask
 
 export const IsStartup = Bridge.IsStartup
 

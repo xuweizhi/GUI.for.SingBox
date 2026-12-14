@@ -1,7 +1,8 @@
 import { DefaultOutbound } from '@/constant/profile'
-import { Outbound, RuleAction } from '@/enums/kernel'
+import { Outbound } from '@/enums/kernel'
 import { ensureNodeGroupOutlet, pruneUnusedNodeGroupOutlets, type NodeGroupOutletBehavior } from '@/utils/nodeGroupOutlet'
 import { findOutboundGraphIssues, getPrimaryProxyOutbound } from '@/utils/outboundPolicy'
+import { outboundReferences } from '@/utils/profileReferences'
 import { resolveProxyChain } from '@/views/HomeView/nodeController'
 
 import type { CoreApiProxy } from '@/types/kernel'
@@ -125,28 +126,12 @@ const uniqueOutboundTag = (outbounds: App.Outbound[], desired: string, currentId
   return `${desired} (${seq})`
 }
 
-const isOutboundReferenced = (
-  profile: Pick<App.Profile, 'outbounds' | 'route' | 'dns' | 'experimental' | 'primary_proxy_outbound'>,
-  outboundId: string,
-) => {
-  if (profile.primary_proxy_outbound === outboundId) return true
-  if (profile.route.final === outboundId) return true
-  if (profile.experimental?.clash_api?.external_ui_download_detour === outboundId) return true
-  if (profile.route.rules.some((r) => r.action === RuleAction.Route && r.outbound === outboundId)) {
-    return true
-  }
-  if (profile.route.rule_set.some((rs) => rs.download_detour === outboundId)) return true
-  if (profile.dns?.servers.some((s) => s.detour === outboundId)) return true
-  return profile.outbounds.some(
-    (o) =>
-      o.pre_proxy === outboundId ||
-      o.outbounds.some((m) => m.type === 'Built-in' && m.id === outboundId),
-  )
-}
-
 const pruneUnusedManagedHomePreProxy = (profile: App.Profile) => {
   const idx = profile.outbounds.findIndex((o) => o.id === HOME_PRE_PROXY_OUTBOUND_ID)
-  if (idx !== -1 && !isOutboundReferenced(profile, HOME_PRE_PROXY_OUTBOUND_ID)) {
+  if (
+    idx !== -1 &&
+    !outboundReferences(profile).some((ref) => ref.id === HOME_PRE_PROXY_OUTBOUND_ID)
+  ) {
     profile.outbounds.splice(idx, 1)
   }
   pruneUnusedNodeGroupOutlets(profile)
@@ -261,14 +246,20 @@ export const findRuntimeNodeTag = (
   groupAll: string[] | undefined,
   desiredTag: string,
   subscriptionName?: string,
+  identity?: { key: string; resolve: (tag: string) => string; allowNameFallback: boolean },
 ): string | undefined => {
   if (!groupAll?.length || !desiredTag) return undefined
-  if (groupAll.includes(desiredTag)) return desiredTag
-  if (subscriptionName) {
-    const qualified = `${desiredTag} [${subscriptionName}]`
-    if (groupAll.includes(qualified)) return qualified
+  if (identity) {
+    const matches = groupAll.filter((tag) => identity.resolve(tag) === identity.key)
+    if (matches.length === 1) return matches[0]
+    if (matches.length || !identity.allowNameFallback) return undefined
   }
-  return groupAll.find((candidate) => stripViaSuffix(candidate) === desiredTag)
+  const qualified = subscriptionName ? `${desiredTag} [${subscriptionName}]` : undefined
+  const matches = groupAll.filter((tag) => {
+    const base = stripViaSuffix(tag)
+    return base === desiredTag || base === qualified
+  })
+  return matches.length === 1 ? matches[0] : undefined
 }
 
 export const findRestoredExitNodeTag = (

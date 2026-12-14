@@ -19,6 +19,7 @@ build: frontend
 test: frontend
 	$(GO) test ./...
 	cd frontend && $(PNPM) test
+	node scripts/test-taskworker-paths.mjs
 	./scripts/test-headless-systemd-service.sh
 	./scripts/test-rebuild-restart-headless.sh
 

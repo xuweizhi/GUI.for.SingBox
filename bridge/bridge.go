@@ -49,6 +49,7 @@ func CreateApp(fs embed.FS) *App {
 	}
 
 	app := NewApp()
+	reapInheritedCore()
 	extractEmbeddedFiles(fs)
 	return app
 }

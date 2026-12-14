@@ -1,7 +1,6 @@
 package bridge
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -18,10 +17,9 @@ const (
 )
 
 type headlessCoreStartupSpec struct {
-	path           string
-	args           []string
-	env            map[string]string
-	controllerPort uint32
+	path string
+	args []string
+	env  map[string]string
 }
 
 type headlessCoreConfig struct {
@@ -42,11 +40,8 @@ func (a *App) startHeadlessCoreIfNeeded() error {
 		return nil
 	}
 
-	if pid, ok := a.findExistingHeadlessCore(spec.controllerPort); ok {
+	if pid := a.findOwnedCore(currentConfig().Kernel.Branch, spec.args); pid > 0 {
 		log.Printf("Headless core already running with PID %d", pid)
-		if err := os.WriteFile(resolvePath(headlessCorePidFilePath), []byte(strconv.Itoa(pid)), 0644); err != nil {
-			log.Printf("Failed to write headless core PID file: %v", err)
-		}
 		return nil
 	}
 
@@ -74,44 +69,17 @@ func loadHeadlessCoreStartupSpec() (*headlessCoreStartupSpec, error) {
 	}
 
 	configPath := resolvePath(headlessCoreConfigFilePath)
-	configData, err := os.ReadFile(configPath)
+	_, err := os.Stat(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("headless core auto-start skipped: core config not found at %s", configPath)
 	}
 
-	controllerPort := uint32(20123)
-	var coreConfig headlessCoreConfig
-	if err := json.Unmarshal(configData, &coreConfig); err == nil {
-		controllerPort = parseControllerPort(coreConfig.Experimental.ClashAPI.ExternalController, 20123)
-	}
-
 	runtimeConfig := getHeadlessKernelRuntimeConfig()
 	return &headlessCoreStartupSpec{
-		path:           headlessCoreWorkingDirectory + "/" + getHeadlessCoreFileName(),
-		args:           processHeadlessCoreArgs(runtimeConfig.Args),
-		env:            processHeadlessCoreEnv(runtimeConfig.Env),
-		controllerPort: controllerPort,
+		path: headlessCoreWorkingDirectory + "/" + getHeadlessCoreFileName(),
+		args: processHeadlessCoreArgs(runtimeConfig.Args),
+		env:  processHeadlessCoreEnv(runtimeConfig.Env),
 	}, nil
-}
-
-func (a *App) findExistingHeadlessCore(port uint32) (int, bool) {
-	result := a.FindListeningProcess(port)
-	if !result.Flag {
-		return 0, false
-	}
-
-	pid, err := strconv.Atoi(result.Data)
-	if err != nil || pid <= 0 {
-		return 0, false
-	}
-
-	path := headlessCoreWorkingDirectory + "/" + getHeadlessCoreFileName()
-	args := processHeadlessCoreArgs(getHeadlessKernelRuntimeConfig().Args)
-	if !processMatchesCore(int32(pid), path, args) {
-		return 0, false
-	}
-
-	return pid, true
 }
 
 func getHeadlessKernelRuntimeConfig() KernelRuntimeConfig {

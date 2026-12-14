@@ -66,9 +66,11 @@ vi.mock('@/stores', async () => {
 })
 
 vi.mock('@/utils', () => ({
+  APP_TITLE: 'Test',
   message: { warn: mocks.warn },
 }))
 
+vi.mock('@/lang', () => ({ default: { global: { t: (key: string) => key } } }))
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({
     t: (key: string) => key,

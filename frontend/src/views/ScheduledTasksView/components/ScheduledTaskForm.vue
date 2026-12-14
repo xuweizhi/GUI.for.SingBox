@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, inject, h } from 'vue'
+import { ref, inject, h, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { IsNotificationAvailable, RequestNotificationAuthorization } from '@/bridge'
@@ -12,9 +12,11 @@ import {
   useRulesetsStore,
   usePluginsStore,
 } from '@/stores'
-import { previewCode, deepClone, formatDate, isValidCron, message, sampleID } from '@/utils'
+import { previewCode, deepClone, message, sampleID } from '@/utils'
 
 import Button from '@/components/Button/index.vue'
+
+import { displayZone, readSchedule, scheduleText } from '../schedule'
 
 interface Props {
   id?: string
@@ -47,8 +49,7 @@ const pluginsStore = usePluginsStore()
 const handleCancel = inject('cancel') as any
 const handleSubmit = inject('submit') as any
 
-const handleSave = async () => {
-  if (loading.value) return
+const saveTask = async () => {
   errorField.value = ''
   if (!task.value.name.trim()) {
     return invalid('name')
@@ -56,9 +57,10 @@ const handleSave = async () => {
   if (!task.value.cron.trim()) {
     return invalid('cron')
   }
-  const { ok, reason } = isValidCron(task.value.cron)
-  if (!ok) {
-    return invalid('cron', String(reason))
+  try {
+    await readSchedule(task.value)
+  } catch (error) {
+    return invalid('cron', String(error))
   }
 
   switch (task.value.type) {
@@ -90,8 +92,6 @@ const handleSave = async () => {
       break
   }
 
-  loading.value = true
-
   try {
     if (props.id) {
       await scheduledTasksStore.editScheduledTask(props.id, task.value)
@@ -103,6 +103,14 @@ const handleSave = async () => {
   } catch (error: any) {
     console.error(error)
     message.error(error)
+  }
+}
+
+const handleSave = async () => {
+  if (loading.value) return
+  loading.value = true
+  try {
+    await saveTask()
   } finally {
     loading.value = false
   }
@@ -117,34 +125,55 @@ const handleUse = (list: string[], id: string) => {
   }
 }
 
-const handleValidate = () => {
-  const { ok, reason } = isValidCron(task.value.cron)
-  if (!ok) {
-    message.error(reason)
-    return
+const preview = ref<Awaited<ReturnType<typeof readSchedule>>>()
+const previewError = ref('')
+const scheduleLabel = (schedule: Awaited<ReturnType<typeof readSchedule>>) =>
+  t(schedule.backend ? 'scheduledtasks.serverZone' : 'scheduledtasks.browserZone', [
+    schedule.zone,
+    displayZone(),
+  ])
+
+const handleValidate = async () => {
+  try {
+    const schedule = await readSchedule(task.value)
+    message.success(scheduleLabel(schedule))
+  } catch (error) {
+    message.error(String(error))
   }
-  message.success('common.success')
 }
 
-const handleViewNextRuns = () => {
-  const { ok, reason, instance } = isValidCron(task.value.cron)
-  if (!ok) {
-    message.error(reason)
-    return
+const handleViewNextRuns = async () => {
+  try {
+    const schedule = await readSchedule(task.value)
+    previewCode(t('scheduledtasks.next'), scheduleText(schedule, scheduleLabel(schedule)), 'text')
+  } catch (error) {
+    message.error(String(error))
   }
-  const list = instance!.nextRuns(20).map((v, i) => {
-    const index = (i + 1).toString().padStart(2, '0')
-    return `${index}.  ${formatDate(v.getTime(), 'YYYY-MM-DD HH:mm:ss')}`
-  })
-  previewCode(t('scheduledtasks.next'), list.join('\n'), 'text')
 }
 
-const nextRuns = computed(
-  () =>
-    isValidCron(task.value.cron)
-      .instance?.nextRuns(3)
-      .map((d) => formatDate(d.getTime(), 'YYYY-MM-DD HH:mm:ss')) || [],
+watch(
+  () => [task.value.cron, task.value.type, task.value.subscriptions, task.value.plugins],
+  (_, __, cleanup) => {
+    preview.value = undefined
+    previewError.value = ''
+    if (!task.value.cron.trim()) return
+    let active = true
+    const timer = setTimeout(async () => {
+      try {
+        const schedule = await readSchedule(task.value)
+        if (active) preview.value = schedule
+      } catch (error) {
+        if (active) previewError.value = String(error)
+      }
+    }, 250)
+    cleanup(() => {
+      active = false
+      clearTimeout(timer)
+    })
+  },
+  { deep: true, immediate: true },
 )
+
 const onNotificationChange = async (v: boolean) => {
   if (v) {
     try {
@@ -232,9 +261,20 @@ defineExpose({ modalSlots })
         <small v-if="errorField === 'cron'" class="field-error" role="alert">{{
           errorMessage
         }}</small>
-        <div v-if="nextRuns.length" aria-live="polite" class="text-muted text-12">
-          {{ t('scheduledtasks.next') }} · {{ nextRuns.join(' / ') }}
+        <div v-if="preview" aria-live="polite" class="text-muted text-12">
+          <div>{{ scheduleLabel(preview) }}</div>
+          <div v-if="preview.reason">
+            {{
+              preview.reason === 'unsupported' || preview.reason === 'unregistered'
+                ? t('scheduledtasks.unavailable')
+                : preview.reason
+            }}
+          </div>
+          {{ t('scheduledtasks.next') }} · {{ preview.runs.slice(0, 3).join(' / ') }}
         </div>
+        <small v-else-if="previewError && errorField !== 'cron'" role="alert" class="field-error">{{
+          previewError
+        }}</small>
         <div class="flex flex-wrap items-center gap-6">
           <Button type="normal" size="small" :disabled="!task.cron" @click="handleValidate">
             {{ t('scheduledtask.validate') }}

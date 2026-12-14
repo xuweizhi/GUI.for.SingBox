@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, nextTick, useTemplateRef } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 
@@ -16,6 +16,8 @@ import {
   isValidJson,
   message,
 } from '@/utils'
+import { EditConflict } from '@/utils/mergeEdits'
+import { nativeOutbounds, profileIssues } from '@/utils/profileReferences'
 
 interface Props {
   id?: string
@@ -87,6 +89,14 @@ const nodeGroupsStore = useNodeGroupsStore()
 const loading = ref(false)
 const currentStep = ref(Math.max(1, Math.min(Step.MixinScript, props.step)))
 
+watch(
+  () => [props.step, route.query.step] as const,
+  ([step, query]) => {
+    if (query != null) editorMode.value = 'advanced'
+    currentStep.value = step
+  },
+)
+
 const selectStep = (step: number) => {
   const next = Math.max(1, Math.min(Step.MixinScript, step))
   currentStep.value = next
@@ -117,9 +127,10 @@ const inboundOptions = computed(() =>
   profile.value.inbounds.map((v) => ({ label: v.tag, value: v.id })),
 )
 
-const outboundOptions = computed(() =>
-  profile.value.outbounds.map((v) => ({ label: v.tag, value: v.id })),
-)
+const outboundOptions = computed(() => [
+  ...profile.value.outbounds.map((v) => ({ label: v.tag, value: v.id })),
+  ...nativeOutbounds(profile.value.native).map((v) => ({ label: v.tag, value: v.tag })),
+])
 
 const serverOptions = computed(() =>
   profile.value.dns.servers.map((v) => ({ label: v.tag, value: v.id })),
@@ -149,20 +160,26 @@ const nameRequired = ref(false)
 const graphIssues = computed(() =>
   findOutboundGraphIssues(profile.value.outbounds, nodeGroupsStore.nodeGroups),
 )
+const referenceIssues = computed(() => profileIssues(profile.value))
+const issueStep = {
+  general: Step.General,
+  inbounds: Step.Inbounds,
+  outbounds: Step.Outbounds,
+  route: Step.Route,
+  dns: Step.Dns,
+}
 const validationReport = computed(() => {
   const p = profile.value
   const nameMissing = p.name.trim() ? 0 : 1
   const outboundCount = graphIssues.value.length
-  const outboundIds = new Set(p.outbounds.map((outbound) => outbound.id))
   const rulesetIds = new Set(p.route.rule_set.map((ruleset) => ruleset.id))
   const inboundIds = new Set(p.inbounds.map((inbound) => inbound.id))
-  const serverIds = new Set(p.dns.servers.map((server) => server.id))
-  let routeCount = p.route.final && !outboundIds.has(p.route.final) ? 1 : 0
-  let dnsCount = p.dns.final && !serverIds.has(p.dns.final) ? 1 : 0
+  let routeCount = 0
+  let dnsCount = 0
   const routeRuleLost = (rule: App.Rule) => {
     if (rule.type === RuleType.InsertionPoint) return false
-    let lost = !rule.payload || (!!rule.service_dns_server_id && !serverIds.has(rule.service_dns_server_id))
-    if (rule.action === RuleAction.Route) lost ||= !outboundIds.has(rule.outbound)
+    let lost = !rule.payload
+    if (rule.action === RuleAction.Route) lost ||= !rule.outbound
     else if (rule.action === RuleAction.RouteOptions) lost ||= !isValidJson(rule.outbound)
     if (rule.type === RuleType.Inbound) lost ||= !inboundIds.has(rule.payload)
     else if (rule.type === RuleType.IpIsPrivate)
@@ -174,7 +191,7 @@ const validationReport = computed(() => {
   const dnsRuleLost = (rule: App.DnsRule) => {
     if (rule.type === RuleType.InsertionPoint) return false
     let lost = !rule.payload
-    if (rule.action === RuleAction.Route) lost ||= !serverIds.has(rule.server)
+    if (rule.action === RuleAction.Route) lost ||= !rule.server
     else if (
       rule.action === RuleAction.RouteOptions ||
       rule.action === RuleAction.Predefined
@@ -191,17 +208,31 @@ const validationReport = computed(() => {
   routeCount += p.route.rules.filter((rule) => rule.enable && routeRuleLost(rule)).length
   dnsCount += p.dns.rules.filter((rule) => rule.enable && dnsRuleLost(rule)).length
   const stepIssues = [0, 0, outboundCount, routeCount, dnsCount, 0]
-  const total = nameMissing + outboundCount + routeCount + dnsCount
+  for (const issue of referenceIssues.value) {
+    const index = issueStep[issue.section] - 1
+    stepIssues[index] = (stepIssues[index] || 0) + 1
+  }
+  const total = nameMissing + stepIssues.reduce((sum, count) => sum + count, 0)
   return { nameMissing, stepIssues, total }
 })
 const validationIssueCount = computed(() => validationReport.value.total)
+const firstIssueStep = computed(() =>
+  validationReport.value.stepIssues.findIndex((count) => count > 0),
+)
+const firstIssueLabel = computed(() =>
+  t(
+    validationReport.value.nameMissing
+      ? 'profile.name'
+      : stepItems[firstIssueStep.value]?.title || 'router.profiles',
+  ),
+)
 const jumpToFirstIssue = () => {
   if (validationReport.value.nameMissing) {
     nameRequired.value = true
     document.getElementById('profile-name')?.focus()
     return
   }
-  const idx = validationReport.value.stepIssues.findIndex((count) => count > 0)
+  const idx = firstIssueStep.value
   if (idx !== -1) {
     setEditorMode('advanced')
     selectStep(idx + 1)
@@ -243,13 +274,19 @@ const handleSave = async () => {
     message.error(t('kernel.outbounds.missingNodeGroup', [missingNodeGroup.targetId]))
     return
   }
+  const issue = referenceIssues.value[0]
+  if (issue) {
+    openAdvancedStep(issueStep[issue.section])
+    message.error(t(`profileSimple.${issue.reason}`, [issue.value, issue.path]))
+    return
+  }
   const primaryProxy = getPrimaryProxyOutbound(profile.value)
   profile.value.primary_proxy_outbound = primaryProxy?.id
 
   loading.value = true
   try {
     if (props.id) {
-      await profilesStore.editProfile(props.id, profile.value)
+      await profilesStore.editProfile(props.id, profile.value, JSON.parse(baseline))
     } else {
       await profilesStore.addProfile(profile.value)
     }
@@ -258,7 +295,7 @@ const handleSave = async () => {
     await router.push('/profiles')
   } catch (error: any) {
     console.error('handleSave: ', error)
-    message.error(error)
+    message.error(error instanceof EditConflict ? t('common.editConflict') : error)
   } finally {
     loading.value = false
   }
@@ -361,7 +398,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
         role="status"
         @click="jumpToFirstIssue"
       >
-        {{ t('kernel.route.policy.validationTitle') }} · {{ validationIssueCount }}
+        {{ t('workspace.reviewSection', [firstIssueLabel]) }} · {{ validationIssueCount }}
       </button>
       <span v-else class="profile-health profile-health--ok text-12" role="status"
         >{{ t('workspace.validationOk') }}</span
@@ -381,11 +418,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
           <InboundsConfig v-model="profile.inbounds" />
         </div>
         <div v-show="currentStep === Step.Outbounds">
-          <OutboundsConfig
-            ref="outboundEditor"
-            v-model="profile.outbounds"
-            :native="profile.native"
-          />
+          <OutboundsConfig ref="outboundEditor" v-model="profile.outbounds" :profile="profile" />
         </div>
         <div v-show="currentStep === Step.Route">
           <RouteConfig

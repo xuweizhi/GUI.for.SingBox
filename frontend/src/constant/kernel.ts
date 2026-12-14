@@ -22,7 +22,8 @@ export const CoreLogFilePath = CoreWorkingDirectory + '/sing-box.log'
 export const CoreConfigFilePath = CoreWorkingDirectory + '/config.json'
 export const CoreConfigStagedFilePath = CoreConfigFilePath + '.staged'
 export const CoreConfigBackupFilePath = CoreConfigFilePath + '.lkg'
-export const CoreCacheFilePath = CoreWorkingDirectory + '/cache.db'
+export const CoreCacheFileName = 'cache.db'
+export const CoreCacheFilePath = CoreWorkingDirectory + '/' + CoreCacheFileName
 
 // Node endpoint domains must not depend on a public DNS provider that may
 // refuse or poison provider-owned domains. Keep a native resolver available

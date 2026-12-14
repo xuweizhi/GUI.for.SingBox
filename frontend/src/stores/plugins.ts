@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-import { FileExists, HttpGet, ReadFile, RemoveFile, Requests, WriteFile } from '@/bridge'
+import { HttpGet, ReadFile, ReleaseResourceCache, Requests, WriteFile } from '@/bridge'
 import { PluginHubFilePath, PluginsFilePath } from '@/constant/app'
 import { PluginTrigger, PluginTriggerEvent, RequestMethod } from '@/enums/app'
 import { useAppSettingsStore } from '@/stores'
@@ -17,7 +17,14 @@ import {
   readonly,
   base64Encode,
 } from '@/utils'
-import { persistConfigFiles, withConfigMutation, parseResourceList } from '@/utils/configPersistence'
+import { withConfigMutation, parseResourceList } from '@/utils/configPersistence'
+
+import {
+  readOptionalText,
+  revisionOf,
+  useResourceVersions,
+  type ResourceSource,
+} from './resourceVersions'
 
 type PluginRuntimeCache = {
   plugin: App.Plugin
@@ -25,74 +32,40 @@ type PluginRuntimeCache = {
   module?: Promise<{ named: Recordable; defaults?: Recordable }>
 }
 
-const PluginsCache: Recordable<PluginRuntimeCache> = Object.create(null)
-
-const PluginsTriggerMap: Partial<
-  Record<
-    PluginTrigger,
-    {
-      fnName: PluginTriggerEvent
-      observers: string[]
-    }
-  >
-> = {
-  [PluginTrigger.OnManual]: {
-    fnName: PluginTriggerEvent.OnManual,
-    observers: [],
-  },
-  [PluginTrigger.OnSubscribe]: {
-    fnName: PluginTriggerEvent.OnSubscribe,
-    observers: [],
-  },
-  [PluginTrigger.OnGenerate]: {
-    fnName: PluginTriggerEvent.OnGenerate,
-    observers: [],
-  },
-  [PluginTrigger.OnStartup]: {
-    fnName: PluginTriggerEvent.OnStartup,
-    observers: [],
-  },
-  [PluginTrigger.OnShutdown]: {
-    fnName: PluginTriggerEvent.OnShutdown,
-    observers: [],
-  },
-  [PluginTrigger.OnReady]: {
-    fnName: PluginTriggerEvent.OnReady,
-    observers: [],
-  },
-  [PluginTrigger.OnReload]: {
-    fnName: PluginTriggerEvent.OnReload,
-    observers: [],
-  },
-  [PluginTrigger.OnCoreStarted]: {
-    fnName: PluginTriggerEvent.OnCoreStarted,
-    observers: [],
-  },
-  [PluginTrigger.OnCoreStopped]: {
-    fnName: PluginTriggerEvent.OnCoreStopped,
-    observers: [],
-  },
-  [PluginTrigger.OnBeforeCoreStart]: {
-    fnName: PluginTriggerEvent.OnBeforeCoreStart,
-    observers: [],
-  },
-  [PluginTrigger.OnBeforeCoreStop]: {
-    fnName: PluginTriggerEvent.OnBeforeCoreStop,
-    observers: [],
-  },
+const triggerEvents: Partial<Record<PluginTrigger, PluginTriggerEvent>> = {
+  [PluginTrigger.OnManual]: PluginTriggerEvent.OnManual,
+  [PluginTrigger.OnSubscribe]: PluginTriggerEvent.OnSubscribe,
+  [PluginTrigger.OnGenerate]: PluginTriggerEvent.OnGenerate,
+  [PluginTrigger.OnStartup]: PluginTriggerEvent.OnStartup,
+  [PluginTrigger.OnShutdown]: PluginTriggerEvent.OnShutdown,
+  [PluginTrigger.OnReady]: PluginTriggerEvent.OnReady,
+  [PluginTrigger.OnReload]: PluginTriggerEvent.OnReload,
+  [PluginTrigger.OnCoreStarted]: PluginTriggerEvent.OnCoreStarted,
+  [PluginTrigger.OnCoreStopped]: PluginTriggerEvent.OnCoreStopped,
+  [PluginTrigger.OnBeforeCoreStart]: PluginTriggerEvent.OnBeforeCoreStart,
+  [PluginTrigger.OnBeforeCoreStop]: PluginTriggerEvent.OnBeforeCoreStop,
 }
 
 export const usePluginsStore = defineStore('plugins', () => {
   const appSettingsStore = useAppSettingsStore()
-
+  const resources = useResourceVersions()
   const plugins = ref<App.Plugin[]>([])
   const pluginHub = ref<App.Plugin[]>([])
+  const PluginsCache: Recordable<PluginRuntimeCache> = Object.create(null)
+  const installingIDs = new Set<string>()
+  const triggerConfig = (trigger: PluginTrigger) => ({
+    fnName: triggerEvents[trigger]!,
+    observers: plugins.value
+      .filter((item) => !item.disabled && item.triggers.includes(trigger))
+      .map(({ id }) => id),
+  })
 
   const setupPlugins = async () => {
+    const data = await readOptionalText(PluginsFilePath)
+    const parsed = parseResourceList<App.Plugin>(data)
     for (const id of Object.keys(PluginsCache)) releasePluginRuntimeCache(id)
-    for (const entry of Object.values(PluginsTriggerMap)) entry.observers = []
-    const data = await ignoredError(ReadFile, PluginsFilePath)
-    plugins.value = parseResourceList(data)
+    plugins.value = parsed
+    resources.track(PluginsFilePath, data)
 
     const list = await ignoredError(ReadFile, PluginHubFilePath)
     pluginHub.value = []
@@ -100,12 +73,13 @@ export const usePluginsStore = defineStore('plugins', () => {
       try {
         const cached = JSON.parse(list)
         if (Array.isArray(cached)) pluginHub.value = cached
-      } catch (error) {console.warn('Invalid plugin hub cache:', error)}
+      } catch (error) {
+        console.warn('Invalid plugin hub cache:', error)
+      }
     }
 
     for (const plugin of plugins.value) {
       upsertPluginCache(plugin)
-      syncPluginObservers(plugin, !plugin.disabled)
     }
   }
 
@@ -127,25 +101,6 @@ export const usePluginsStore = defineStore('plugins', () => {
       JSON.stringify(oldPlugin.menus) !== JSON.stringify(newPlugin.menus) ||
       JSON.stringify(oldPlugin.context) !== JSON.stringify(newPlugin.context)
     )
-  }
-
-  const syncPluginObservers = (plugin: App.Plugin, enabled = true) => {
-    const triggers = Object.keys(PluginsTriggerMap) as PluginTrigger[]
-    const activePluginMap = new Map(
-      plugins.value.flatMap((item) =>
-        item.id !== plugin.id && !item.disabled ? [[item.id, item] as const] : [],
-      ),
-    )
-
-    enabled && activePluginMap.set(plugin.id, plugin)
-
-    triggers.forEach((trigger) => {
-      PluginsTriggerMap[trigger]!.observers = plugins.value.flatMap((item) =>
-        activePluginMap.has(item.id) && activePluginMap.get(item.id)!.triggers.includes(trigger)
-          ? [item.id]
-          : [],
-      )
-    })
   }
 
   const createPluginSourceMapComment = (
@@ -223,7 +178,7 @@ export const usePluginsStore = defineStore('plugins', () => {
     ])
 
     for (const trigger of cache.plugin.triggers) {
-      const event = PluginsTriggerMap[trigger]?.fnName
+      const event = triggerEvents[trigger]
       event && events.add(event)
     }
 
@@ -251,11 +206,12 @@ export const usePluginsStore = defineStore('plugins', () => {
     const blob = new Blob([source], { type: 'text/javascript' })
     const url = URL.createObjectURL(blob)
     const contexts = ((globalThis as any).__GUI_FOR_CORES_PLUGIN_CONTEXT__ ??= Object.create(null))
-    const metadata = getPluginMetadata(id)
+    const metadata = getPluginMetadata(id, cache.plugin)
     contexts[url] = metadata
     try {
       const named = await import(/* @vite-ignore */ url)
-      const defaults = typeof named.default === 'function' ? await named.default(metadata) : named.default
+      const defaults =
+        typeof named.default === 'function' ? await named.default(metadata) : named.default
       return { named, defaults }
     } finally {
       delete contexts[url]
@@ -278,9 +234,9 @@ export const usePluginsStore = defineStore('plugins', () => {
     id: string,
     event: PluginTriggerEvent,
     args: any[] = [],
-    options?: { allowDisabled?: boolean; allowUndefined?: boolean },
+    options?: { allowDisabled?: boolean; allowUndefined?: boolean; staged?: PluginRuntimeCache },
   ) => {
-    const cache = PluginsCache[id]
+    const cache = options?.staged ?? PluginsCache[id]
     if (!cache) throw `${id} Not Found`
     const pluginName = cache.plugin.name
     if (cache.plugin.disabled && !options?.allowDisabled) {
@@ -290,7 +246,8 @@ export const usePluginsStore = defineStore('plugins', () => {
     try {
       const pending = loadPluginModule(id, cache)
       const { defaults, named } = await pending
-      if (PluginsCache[id]?.module !== pending) throw new Error('Plugin was reloaded')
+      if (!options?.staged && PluginsCache[id]?.module !== pending)
+        throw new Error('Plugin was reloaded')
       const defaultHandler = defaults?.[event]
       const moduleHandler = named[event]
       if (typeof defaultHandler === 'function' && typeof moduleHandler === 'function') {
@@ -309,7 +266,7 @@ export const usePluginsStore = defineStore('plugins', () => {
     }
   }
 
-  const getPluginMetadata = (id: string) => {
+  const getPluginMetadata = (id: string, candidate?: App.Plugin) => {
     const lastConfiguration: Recordable = { time: 0, data: undefined }
     const buildConfiguration = (plugin: App.Plugin) => {
       const now = performance.now()
@@ -347,7 +304,7 @@ export const usePluginsStore = defineStore('plugins', () => {
         return lastPlugin.data
       }
       const cache = PluginsCache[id]
-      const plugin = cache?.plugin || plugins.value.find((item) => item.id === id)
+      const plugin = cache?.plugin || plugins.value.find((item) => item.id === id) || candidate
       if (!plugin) throw new Error()
 
       lastPlugin.time = now
@@ -380,7 +337,7 @@ export const usePluginsStore = defineStore('plugins', () => {
 
         if (p === 'status') {
           plugin.status = newValue
-          void updatePluginState(plugin.id, plugin).catch(console.error)
+          if (PluginsCache[id]) void updatePluginState(plugin.id, plugin).catch(console.error)
           return true
         }
 
@@ -391,7 +348,7 @@ export const usePluginsStore = defineStore('plugins', () => {
       ownKeys() {
         const plugin = getPlugin()
         const configuration = buildConfiguration(plugin)
-        return [...Reflect.ownKeys(plugin), ...Reflect.ownKeys(configuration)]
+        return [...new Set([...Reflect.ownKeys(plugin), ...Reflect.ownKeys(configuration)])]
       },
 
       getOwnPropertyDescriptor() {
@@ -409,34 +366,34 @@ export const usePluginsStore = defineStore('plugins', () => {
     return !cache || !cache.plugin || cache.plugin.disabled
   }
 
-  const reloadPlugin = async (plugin: App.Plugin, code = '', reloadTrigger = false) => {
+  const reloadPlugin = async (plugin: App.Plugin, code = '') => {
     const { path } = plugin
     if (!code) {
       code = await ReadFile(path)
     }
     await disposePluginInstance(plugin.id)
     upsertPluginCache(plugin, normalizePluginCode(plugin, code))
-    if (reloadTrigger) {
-      syncPluginObservers(plugin, !plugin.disabled)
-    }
   }
 
-  const persistPlugins = (items: App.Plugin[]) =>
-    persistConfigFiles([
+  const persistPlugins = (items: App.Plugin[], source?: ResourceSource) =>
+    resources.saveResource(
       {
         path: PluginsFilePath,
         content: stringifyNoFolding(omitArray(items, ['updating', 'loading', 'running'])),
       },
-    ])
+      source,
+    )
   const savePlugins = () => withConfigMutation(() => persistPlugins(plugins.value))
 
   const addPlugin = async (plugin: App.Plugin) => {
-    await _doUpdatePlugin(plugin, undefined, true)
-    await runPluginEvent(plugin.id, PluginTriggerEvent.OnInstall, [], {
-      allowDisabled: true,
-      allowUndefined: true,
-    })
-    await savePlugins()
+    if (getPluginById(plugin.id) || installingIDs.has(plugin.id))
+      throw new Error('Plugin already installed')
+    installingIDs.add(plugin.id)
+    try {
+      await _doUpdatePlugin(plugin, undefined, true)
+    } finally {
+      installingIDs.delete(plugin.id)
+    }
   }
 
   const warnCleanup = (error: unknown) => console.warn('Plugin cleanup failed:', error)
@@ -463,20 +420,17 @@ export const usePluginsStore = defineStore('plugins', () => {
     await withConfigMutation(async () => {
       await persistPlugins(plugins.value.filter((item) => item.id !== id))
       plugins.value = plugins.value.filter((item) => item.id !== id)
-      syncPluginObservers(plugin, false)
       releasePluginRuntimeCache(id)
     })
 
-    if (plugin.path.startsWith('data')) {
-      await RemoveFile(plugin.path).catch(() => {})
+    if (plugin.type === 'Http' && plugin.managedDigest) {
+      await ReleaseResourceCache(plugin.path, plugin.managedDigest).catch(warnCleanup)
     }
     if (appSettingsStore.app.pluginSettings[plugin.id]) {
       if (await confirm('Tips', 'plugins.removeConfiguration').catch(() => 0)) {
         delete appSettingsStore.app.pluginSettings[plugin.id]
       }
     }
-
-    await savePlugins()
   }
 
   const editPlugin = async (id: string, newPlugin: App.Plugin) => {
@@ -503,7 +457,6 @@ export const usePluginsStore = defineStore('plugins', () => {
       const next = plugins.value.map((item, i) => (i === index ? newPlugin : item))
       await persistPlugins(next)
       plugins.value.splice(index, 1, newPlugin)
-      syncPluginObservers(newPlugin, !newPlugin.disabled)
       if (shouldDisable) {
         releasePluginRuntimeCache(id)
       } else {
@@ -527,18 +480,25 @@ export const usePluginsStore = defineStore('plugins', () => {
       if (idx === -1) return
       const current = plugins.value[idx]!
       const status = newPlugin.status
-      const next = plugins.value.map((item, index) => index === idx ? {...current, status} : item)
+      const next = plugins.value.map((item, index) =>
+        index === idx ? { ...current, status } : item,
+      )
       await persistPlugins(next)
       current.status = status
       if (PluginsCache[id]) PluginsCache[id]!.plugin.status = status
     })
 
-  const _doUpdatePlugin = async (plugin: App.Plugin, replacement?: App.Plugin, installing = false) => {
+  const _doUpdatePlugin = async (
+    plugin: App.Plugin,
+    replacement?: App.Plugin,
+    installing = false,
+    bulk = false,
+  ) => {
     // Fetch and normalize before publishing either the installed version or its source.
     const identity = (item: App.Plugin) =>
       JSON.stringify(omitArray([item], ['disabled', 'status', 'updating', 'loading', 'running']))
     const installedIdentity = identity(plugin)
-    let nextPlugin = {...deepClone(replacement || plugin), id: plugin.id, path: plugin.path}
+    let nextPlugin = { ...deepClone(replacement || plugin), id: plugin.id, path: plugin.path }
     if (!replacement && plugin.id.startsWith('plugin-')) {
       const candidate = pluginHub.value.find((item) => item.id === plugin.id)
       if (!candidate) throw new Error('Plugin not found. Please update the Plugin-Hub.')
@@ -557,48 +517,97 @@ export const usePluginsStore = defineStore('plugins', () => {
     }
 
     let code = ''
-    const createFile = installing && nextPlugin.type === 'File' && !(await FileExists(nextPlugin.path))
+    const previous = await readOptionalText(nextPlugin.path)
+    const revision = revisionOf(previous)
+    const createFile = installing && nextPlugin.type === 'File' && previous === undefined
     if (nextPlugin.type === 'File') {
-      if (!createFile) code = await ReadFile(nextPlugin.path)
+      if (!createFile && previous === undefined) throw new Error('Missing plugin source')
+      code = previous ?? ''
     } else if (nextPlugin.type === 'Http') {
       const { status, body } = await HttpGet<string>(nextPlugin.url)
-      if (status !== 200)
-        throw new Error(`Failed to fetch plugin code from ${nextPlugin.url}. Status: ${status}`)
+      if (status !== 200) throw new Error(`Plugin download failed (status ${status})`)
+      if (typeof body !== 'string' || !body.trim()) throw new Error('Empty plugin response')
       code = body
     }
     code = normalizePluginCode(nextPlugin, code)
-    await disposePluginInstance(plugin.id)
-
-    await withConfigMutation(async () => {
-      const index = plugins.value.findIndex((item) => item.id === plugin.id)
-      const installed = plugins.value[index]
-      if (installing && installed) throw new Error('Plugin already installed')
-      const current = installing ? plugin : installed
-      if (!current || (!installing && identity(current) !== installedIdentity))
-        throw new Error('Plugin changed during update; retry the update')
-      // User state may change while downloading. Configuration overrides stay in app settings;
-      // new schema defaults are merged by getPluginMetadata without discarding user values.
-      nextPlugin = {
-        ...nextPlugin,
-        disabled: current.disabled,
-        status: current.status,
-        updating: current.updating,
-        loading: current.loading,
-        running: current.running,
+    if (
+      nextPlugin.type === 'Http' &&
+      (previous === undefined || (!installing && plugin.managedDigest === revision))
+    ) {
+      nextPlugin.managedDigest = revisionOf(code)
+    } else {
+      delete nextPlugin.managedDigest
+    }
+    // Run onInstall privately. It may save settings, so do not hold the mutation
+    // queue while invoking it. No trigger can see this module before commit.
+    const staged: PluginRuntimeCache | undefined = installing
+      ? { plugin: nextPlugin, code }
+      : undefined
+    try {
+      if (staged) {
+        await runPluginEvent(plugin.id, PluginTriggerEvent.OnInstall, [], {
+          allowDisabled: true,
+          allowUndefined: true,
+          staged,
+        })
+      } else {
+        if (bulk && getPluginById(plugin.id)?.disabled) return false
+        await disposePluginInstance(plugin.id)
       }
-      const next = installing ? [...plugins.value,nextPlugin] : plugins.value.map((item, i) => (i === index ? nextPlugin : item))
-      await persistConfigFiles([
-        ...(nextPlugin.type === 'File' && !createFile ? [] : [{ path: nextPlugin.path, content: code }]),
-        {
-          path: PluginsFilePath,
-          content: stringifyNoFolding(omitArray(next, ['updating', 'loading', 'running'])),
-        },
-      ])
-      if (installing) plugins.value.push(nextPlugin)
-      else plugins.value.splice(index, 1, nextPlugin)
-      upsertPluginCache(nextPlugin, code)
-      syncPluginObservers(nextPlugin, !nextPlugin.disabled)
+      return await withConfigMutation(async () => {
+        const index = plugins.value.findIndex((item) => item.id === plugin.id)
+        const installed = plugins.value[index]
+        if (installing && installed) throw new Error('Plugin already installed')
+        const current = installing ? nextPlugin : installed
+        if (bulk && current?.disabled) return false
+        if (!current || (!installing && identity(current) !== installedIdentity))
+          throw new Error('Plugin changed during update; retry the update')
+        // User state may change while downloading. Configuration overrides stay in app settings;
+        // new schema defaults are merged by getPluginMetadata without discarding user values.
+        nextPlugin = {
+          ...nextPlugin,
+          disabled: current.disabled,
+          status: current.status,
+          updating: current.updating,
+          loading: current.loading,
+          running: current.running,
+        }
+        const next = installing
+          ? [...plugins.value, nextPlugin]
+          : plugins.value.map((item, i) => (i === index ? nextPlugin : item))
+        await persistPlugins(
+          next,
+          nextPlugin.type === 'File' && !createFile
+            ? undefined
+            : { path: nextPlugin.path, content: code, revision },
+        )
+        if (installing) plugins.value.push(nextPlugin)
+        else plugins.value.splice(index, 1, nextPlugin)
+        if (staged) {
+          staged.plugin = nextPlugin
+          PluginsCache[plugin.id] = staged
+        } else upsertPluginCache(nextPlugin, code)
+        return true
+      })
+    } catch (error) {
+      if (staged?.module)
+        await runPluginEvent(plugin.id, PluginTriggerEvent.OnDispose, [], {
+          allowDisabled: true,
+          allowUndefined: true,
+          staged,
+        }).catch(warnCleanup)
+      throw error
+    }
+  }
+
+  const savePluginSource = async (plugin: App.Plugin, code: string, revision: string) => {
+    await withConfigMutation(async () => {
+      const current = getPluginById(plugin.id)
+      if (current?.path !== plugin.path) throw new Error('Plugin changed during editing')
+      await persistPlugins(plugins.value, { path: current.path, content: code, revision })
     })
+    const current = getPluginById(plugin.id)
+    if (current?.path === plugin.path) await reloadPlugin(current, code)
   }
 
   const reloadFromDisk = async () => {
@@ -609,23 +618,28 @@ export const usePluginsStore = defineStore('plugins', () => {
       )
     }
     return withConfigMutation(async () => {
-      const parsed = parseResourceList<App.Plugin>(await ReadFile(PluginsFilePath)) as App.Plugin[]
+      const raw = await readOptionalText(PluginsFilePath)
+      const parsed = parseResourceList<App.Plugin>(raw)
       if (!Array.isArray(parsed)) throw new Error('Plugins file must contain an array')
       // A missing source must not prevent managing the other installed plugins.
       const sources = await Promise.all(
         parsed.map(async (plugin) => ({
           plugin,
-          code: await ReadFile(plugin.path).then(code => normalizePluginCode(plugin,code)).catch(error => {console.warn('Failed to read plugin source:',plugin.path,error); return undefined}),
+          code: await ReadFile(plugin.path)
+            .then((code) => normalizePluginCode(plugin, code))
+            .catch((error) => {
+              console.warn('Failed to read plugin source:', plugin.path, error)
+              return undefined
+            }),
         })),
       )
       for (const plugin of plugins.value) {
-        syncPluginObservers(plugin, false)
         releasePluginRuntimeCache(plugin.id)
       }
       plugins.value = parsed
+      resources.track(PluginsFilePath, raw)
       for (const { plugin, code } of sources) {
         upsertPluginCache(plugin, code)
-        syncPluginObservers(plugin, !plugin.disabled)
       }
     })
   }
@@ -646,10 +660,11 @@ export const usePluginsStore = defineStore('plugins', () => {
 
   const updatePlugins = async () => {
     const update = async (plugin: App.Plugin) => {
+      if (getPluginById(plugin.id)?.disabled) return
       const result = { ok: true, id: plugin.id, name: plugin.name, result: '' }
       try {
         plugin.updating = true
-        await _doUpdatePlugin(plugin)
+        if (!(await _doUpdatePlugin(plugin, undefined, false, true))) return
         result.result = `Plugin [${plugin.name}] updated successfully.`
       } catch (error: any) {
         result.ok = false
@@ -662,7 +677,11 @@ export const usePluginsStore = defineStore('plugins', () => {
       return result
     }
 
-    const result = await asyncPool(5, plugins.value, update)
+    const result = await asyncPool(
+      5,
+      plugins.value.filter((item) => !item.disabled),
+      update,
+    )
 
     return result.flatMap((v) => (v.ok && v.value) || [])
   }
@@ -684,19 +703,28 @@ export const usePluginsStore = defineStore('plugins', () => {
   const updatePluginHub = async () => {
     pluginHubLoading.value = true
     try {
-      const sources = appSettingsStore.app.plugins.sources.filter(source => source.enable)
-      const results = await Promise.allSettled(sources.map(async source => {
-        const {body} = await Requests<string>({url: source.url, method: RequestMethod.Get, autoTransformBody: false})
-        const entries = JSON.parse(body)
-        if (!Array.isArray(entries)) throw new Error('Plugin source must contain a list')
-        return entries as App.Plugin[]
-      }))
-      const successful = results.filter(result => result.status === 'fulfilled')
-      if (sources.length && !successful.length) throw new Error('Failed to update plugin hub sources')
-      const next = successful.flatMap(result => result.value)
+      const sources = appSettingsStore.app.plugins.sources.filter((source) => source.enable)
+      const results = await Promise.allSettled(
+        sources.map(async (source) => {
+          const { body } = await Requests<string>({
+            url: source.url,
+            method: RequestMethod.Get,
+            autoTransformBody: false,
+          })
+          const entries = JSON.parse(body)
+          if (!Array.isArray(entries)) throw new Error('Plugin source must contain a list')
+          return entries as App.Plugin[]
+        }),
+      )
+      const successful = results.filter((result) => result.status === 'fulfilled')
+      if (sources.length && !successful.length)
+        throw new Error('Failed to update plugin hub sources')
+      const next = successful.flatMap((result) => result.value)
       await WriteFile(PluginHubFilePath, JSON.stringify(next))
       pluginHub.value = next
-    } finally {pluginHubLoading.value = false}
+    } finally {
+      pluginHubLoading.value = false
+    }
   }
 
   const getPluginById = (id: string) => plugins.value.find((v) => v.id === id)
@@ -704,7 +732,7 @@ export const usePluginsStore = defineStore('plugins', () => {
   const getPluginCodefromCache = (id: string) => PluginsCache[id]?.code
 
   const onSubscribeTrigger = async (proxies: Recordable[], subscription: App.Subscription) => {
-    const { fnName, observers } = PluginsTriggerMap[PluginTrigger.OnSubscribe]!
+    const { fnName, observers } = triggerConfig(PluginTrigger.OnSubscribe)
     if (observers.length === 0) return proxies
 
     subscription = deepClone(subscription)
@@ -725,8 +753,8 @@ export const usePluginsStore = defineStore('plugins', () => {
   }
 
   const noParamsTrigger = async (trigger: PluginTrigger, interruptOnError = false) => {
-    const config = PluginsTriggerMap[trigger]
-    if (!config) return
+    const config = triggerConfig(trigger)
+    if (!config.fnName) return
     const { fnName, observers } = config
     if (observers.length === 0) return
 
@@ -752,7 +780,7 @@ export const usePluginsStore = defineStore('plugins', () => {
   }
 
   const onGenerateTrigger = async (config: Recordable, profile: App.Profile) => {
-    const { fnName, observers } = PluginsTriggerMap[PluginTrigger.OnGenerate]!
+    const { fnName, observers } = triggerConfig(PluginTrigger.OnGenerate)
     if (observers.length === 0) return config
 
     profile = deepClone(profile)
@@ -771,7 +799,7 @@ export const usePluginsStore = defineStore('plugins', () => {
   }
 
   const onBeforeCoreStartTrigger = async (params: Recordable, profile: App.Profile) => {
-    const { fnName, observers } = PluginsTriggerMap[PluginTrigger.OnBeforeCoreStart]!
+    const { fnName, observers } = triggerConfig(PluginTrigger.OnBeforeCoreStart)
     if (observers.length === 0) return params
 
     profile = deepClone(profile)
@@ -839,7 +867,7 @@ export const usePluginsStore = defineStore('plugins', () => {
     args = deepClone(args)
     const exitCode = await runPluginEvent(id, event, args)
     if (isNumber(exitCode) && exitCode !== plugin.status) {
-      await updatePluginState(id, {...plugin, status: exitCode})
+      await updatePluginState(id, { ...plugin, status: exitCode })
     }
     return exitCode
   }
@@ -857,6 +885,7 @@ export const usePluginsStore = defineStore('plugins', () => {
     updatePlugins,
     getPluginById,
     reloadPlugin,
+    savePluginSource,
     onSubscribeTrigger,
     onGenerateTrigger,
     onStartupTrigger: () => noParamsTrigger(PluginTrigger.OnStartup),

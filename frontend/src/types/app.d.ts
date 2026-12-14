@@ -245,6 +245,8 @@ declare global {
       type: 'Http' | 'File'
       url: string
       path: string
+      // Only an unmodified, application-created HTTP cache can be reclaimed.
+      managedDigest?: string
       triggers: PluginTrigger[]
       tags: string[]
       hasUI: boolean
@@ -439,6 +441,7 @@ declare global {
     }
 
     interface Inbound {
+      native?: Recordable
       id: string
       type: InboundType
       tag: string
@@ -530,6 +533,7 @@ declare global {
       service_dns_server_id?: string
       // Optional GUI marker identifying managed system/template rules for simplified view folding.
       managed_key?: ManagedRuleKey
+      preset_rule?: { ruleset: string; outbound: string }
     }
 
     interface QuickRuleLists {

@@ -46,6 +46,7 @@ interface Request {
     CancelId?: string
     FileField?: string
     Sha256?: string
+    MaxResponseBytes?: number
     Stream?: string
   }
 }
@@ -70,6 +71,7 @@ const mergeRequestOptions = async (options: Request['options']) => {
     CancelId: '',
     FileField: 'file',
     Sha256: '',
+    MaxResponseBytes: 0,
     Stream: '',
     ...options,
     Proxy: options?.Proxy ?? (await GetRequestProxy()),

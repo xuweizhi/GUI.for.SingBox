@@ -51,18 +51,21 @@ import {
 import { ensureNodeGroupOutlet, pruneUnusedNodeGroupOutlets } from '@/utils/nodeGroupOutlet'
 import { findOutboundGraphIssues } from '@/utils/outboundPolicy'
 
-const createProfile = (): App.Profile => ({
-  id: 'p-1',
-  name: 'Profile 1',
-  log: DefaultLog(),
-  experimental: DefaultExperimental(),
-  inbounds: DefaultInbounds(),
-  outbounds: [],
-  route: DefaultRoute(),
-  dns: DefaultDns(),
-  mixin: DefaultMixin(),
-  script: DefaultScript(),
-})
+import { withoutDefaultStrategies } from './profiles'
+
+const createProfile = (): App.Profile =>
+  withoutDefaultStrategies({
+    id: 'p-1',
+    name: 'Profile 1',
+    log: DefaultLog(),
+    experimental: DefaultExperimental(),
+    inbounds: DefaultInbounds(),
+    outbounds: [],
+    route: DefaultRoute(),
+    dns: DefaultDns(),
+    mixin: DefaultMixin(),
+    script: DefaultScript(),
+  })
 
 const configOptions = {
   enableStableConfigCompat: false,

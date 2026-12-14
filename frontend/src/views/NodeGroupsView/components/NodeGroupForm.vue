@@ -93,7 +93,9 @@ const availableNodes = computed(() => {
     .flatMap((subscription) =>
       subscription.proxies.flatMap((proxy) => {
         const text = `${subscription.name} ${proxy.tag} ${proxy.type}`.toLowerCase()
-        return !query || text.includes(query) ? [{ subscription, proxy }] : []
+        return !query || text.includes(query)
+          ? [{ subscription, proxy, key: nodeGroupNodeKey(subscription.id, proxy.id) }]
+          : []
       }),
     )
 })
@@ -154,17 +156,29 @@ const toggleMember = (
 }
 
 const selectFiltered = () => {
-  for (const { subscription, proxy } of availableNodes.value) {
-    if (!selectedKeys.value.has(nodeGroupNodeKey(subscription.id, proxy.id)))
-      toggleMember(subscription, proxy)
+  const selected = new Set(selectedKeys.value)
+  const additions: App.NodeGroupMember[] = []
+  for (const { subscription, proxy, key } of availableNodes.value) {
+    if (selected.has(key)) continue
+    selected.add(key)
+    additions.push({
+      subscription_id: subscription.id,
+      node_id: proxy.id,
+      last_known_tag: proxy.tag,
+    })
   }
+  if (additions.length) group.value.members = group.value.members.concat(additions)
 }
 const clearMissing = () => {
   const subscriptions = new Map(subscribesStore.subscribes.map((sub) => [sub.id, sub]))
   if (group.value.mode === 'manual') {
-    group.value.members = group.value.members.filter((member) =>
-      subscriptions.get(member.subscription_id)?.proxies.some((node) => node.id === member.node_id),
-    )
+    const nodes = new Map<string, Set<string>>()
+    group.value.members = group.value.members.filter(({ subscription_id: id, node_id }) => {
+      const sub = subscriptions.get(id)
+      if (!sub) return false
+      if (!nodes.has(id)) nodes.set(id, new Set(sub.proxies.map((proxy) => proxy.id)))
+      return nodes.get(id)!.has(node_id)
+    })
   } else {
     for (const item of resolution.value.exceptions ?? []) {
       if (item.status === 'missing')
@@ -295,34 +309,31 @@ defineExpose({ modalSlots })
         </div>
         <Input v-model="keywords" :placeholder="t('nodeGroups.search')" clearable />
         <div class="node-member-grid grid gap-8 overflow-y-auto min-h-128">
-          <Button
+          <button
             v-for="item in availableNodes"
-            :key="nodeGroupNodeKey(item.subscription.id, item.proxy.id)"
-            :type="
-              selectedKeys.has(nodeGroupNodeKey(item.subscription.id, item.proxy.id))
-                ? 'link'
-                : 'text'
-            "
+            :key="item.key"
+            v-memo="[
+              item,
+              item.proxy.tag,
+              item.proxy.type,
+              item.subscription.name,
+              selectedKeys.has(item.key),
+            ]"
+            type="button"
             :data-member="item.proxy.id"
-            :data-selected="selectedKeys.has(nodeGroupNodeKey(item.subscription.id, item.proxy.id))"
-            :aria-pressed="selectedKeys.has(nodeGroupNodeKey(item.subscription.id, item.proxy.id))"
-            class="node-member justify-start"
+            :data-selected="selectedKeys.has(item.key)"
+            :aria-pressed="selectedKeys.has(item.key)"
+            class="node-member flex items-center text-14 text-left cursor-pointer"
             @click="toggleMember(item.subscription, item.proxy)"
           >
-            <span class="node-member__check" aria-hidden="true">
-              <Icon
-                v-if="selectedKeys.has(nodeGroupNodeKey(item.subscription.id, item.proxy.id))"
-                icon="selected"
-                :size="16"
-              />
-            </span>
-            <div class="text-left min-w-0">
-              <div class="line-clamp-1">{{ item.proxy.tag }}</div>
-              <div class="text-12 opacity-70 line-clamp-1">
+            <span class="node-member__check" aria-hidden="true"></span>
+            <span class="min-w-0">
+              <span class="line-clamp-1">{{ item.proxy.tag }}</span>
+              <span class="text-12 opacity-70 line-clamp-1">
                 {{ item.subscription.name }} · {{ item.proxy.type }}
-              </div>
-            </div>
-          </Button>
+              </span>
+            </span>
+          </button>
         </div>
         <Empty v-if="availableNodes.length === 0" />
       </template>
@@ -532,13 +543,34 @@ defineExpose({ modalSlots })
   max-height: 55vh;
 }
 .node-member {
+  border-radius: var(--control-radius, 8px);
+  color: var(--btn-text-color);
+  background: var(--btn-text-bg);
+  line-height: 1.4;
+  font-weight: 500;
   border: 1px solid var(--border-color);
   padding: 12px;
   gap: 10px;
 }
+.node-member:hover {
+  background: var(--btn-text-hover-bg);
+  color: var(--btn-text-hover-color);
+}
+.node-member:focus-visible {
+  outline-offset: -3px;
+}
 .node-member[data-selected='true'] {
+  color: var(--btn-link-color);
   border-color: var(--accent-text);
   background: var(--accent-soft);
+}
+.node-member[data-selected='true'] .node-member__check::after {
+  content: '';
+  width: 6px;
+  height: 11px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
 }
 .node-member__check {
   display: flex;

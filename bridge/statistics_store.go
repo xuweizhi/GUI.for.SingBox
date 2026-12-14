@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -105,6 +107,7 @@ type statisticsShard struct {
 	path string
 	hour time.Time
 	size int64
+	info os.FileInfo
 }
 
 func (s *statisticsService) shards() ([]statisticsShard, error) {
@@ -125,7 +128,7 @@ func (s *statisticsService) shards() ([]statisticsShard, error) {
 		if err != nil {
 			return nil, err
 		}
-		files = append(files, statisticsShard{filepath.Join(s.directory, e.Name()), hour, info.Size()})
+		files = append(files, statisticsShard{filepath.Join(s.directory, e.Name()), hour, info.Size(), info})
 	}
 	return files, nil
 }
@@ -320,9 +323,15 @@ func (s *statisticsService) query(q statisticsQuery) (statisticsReport, error) {
 	default:
 		return r, errors.New("statistics query busy")
 	}
+	// The writer appends completed minutes. Capture the boundary between disk
+	// and memory once, then allow collection to continue during JSON decoding.
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	files, err := s.shards()
+	version := s.status.Version
+	current := s.current
+	current.Rules = maps.Clone(current.Rules)
+	current.Exits = maps.Clone(current.Exits)
+	s.mu.Unlock()
 	if err != nil {
 		return r, errors.New("statistics unavailable")
 	}
@@ -358,7 +367,14 @@ func (s *statisticsService) query(q statisticsQuery) (statisticsReport, error) {
 		if err != nil {
 			return r, errors.New("statistics file unavailable")
 		}
-		scanner := bufio.NewScanner(f)
+		// Opening a different or truncated file would mix two snapshots.
+		// A concurrent append is safe if we only read the recorded prefix.
+		info, err := f.Stat()
+		if err != nil || !os.SameFile(info, file.info) || info.Size() < file.size {
+			f.Close()
+			return statisticsReport{}, errors.New("statistics changed; refresh the report")
+		}
+		scanner := bufio.NewScanner(io.LimitReader(f, file.size))
 		for scanner.Scan() {
 			if len(bytes.TrimSpace(scanner.Bytes())) == 0 {
 				continue
@@ -375,8 +391,14 @@ func (s *statisticsService) query(q statisticsQuery) (statisticsReport, error) {
 		}
 		f.Close()
 	}
-	add(s.current)
+	add(current)
 	r.Truncated = foldStatistics(r.Exits, 50) || r.Truncated
 	r.Truncated = foldStatistics(r.Rules, 50) || r.Truncated
+	s.mu.Lock()
+	changed := version != s.status.Version
+	s.mu.Unlock()
+	if changed {
+		return statisticsReport{}, errors.New("statistics settings changed; refresh the report")
+	}
 	return r, nil
 }

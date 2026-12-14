@@ -4,8 +4,9 @@ import { VueDraggable } from 'vue-draggable-plus'
 import { useI18n } from 'vue-i18n'
 
 import { DraggableOptions } from '@/constant/app'
-import { useAppSettingsStore, useNodeGroupsStore } from '@/stores'
+import { useAppSettingsStore, useNodeGroupsStore, useProfilesStore } from '@/stores'
 import { confirm, message, modal } from '@/utils'
+import { outboundReferences } from '@/utils/profileReferences'
 
 import ResourceActions from '@/components/_common/ResourceActions.vue'
 import ResourcePageShell from '@/components/_common/ResourcePageShell.vue'
@@ -19,6 +20,7 @@ const openRegions = () =>
 const { t } = useI18n()
 const nodeGroupsStore = useNodeGroupsStore()
 const settings = useAppSettingsStore()
+const profilesStore = useProfilesStore()
 const filter = ref('')
 const sort = ref('manual')
 const keywords = ref('')
@@ -68,6 +70,25 @@ const removeGroup = async (group: App.NodeGroup) => {
           )
           .join('\n')
         sections.push(t('nodeGroups.deleteReferenced', [lines]))
+        const affected = profilesStore.profiles.flatMap((profile) => {
+          const removed = new Set(
+            profile.outbounds
+              .filter(
+                (outbound) =>
+                  outbound.source_node_group === group.id &&
+                  outbound.outbounds.every(
+                    (member) => member.type === 'NodeGroup' && member.id === group.id,
+                  ),
+              )
+              .map((outbound) => outbound.id),
+          )
+          if (!removed.size) return []
+          return outboundReferences(profile)
+            .filter((ref) => removed.has(ref.id))
+            .map((ref) => `${profile.name} / ${ref.path}`)
+        })
+        if (affected.length)
+          sections.push(t('profileSimple.clearReferences', [affected.join('\n')]))
       }
       if (dependentGroups.length) {
         const names = dependentGroups.map((item) => item.name).join('\n')

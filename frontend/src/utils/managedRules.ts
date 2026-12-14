@@ -64,10 +64,25 @@ export const detectManagedRuleKey = (
   rule: App.Rule,
   profile: Pick<App.Profile, 'inbounds' | 'outbounds' | 'route'>,
 ): App.ManagedRuleKey | undefined => {
-  if (rule.managed_key) return rule.managed_key
+  if (rule.service_dns_server_id) return undefined
+  const direct =
+    rule.action === RuleAction.Route &&
+    !!rule.outbound &&
+    rule.outbound === resolveDirectOutboundRef(profile)
+  const block =
+    rule.action === RuleAction.Reject
+      ? rule.outbound === RuleActionReject.Default
+      : rule.action === RuleAction.Route &&
+        !!rule.outbound &&
+        rule.outbound === resolveBlockOutboundRef(profile)
   if (rule.type === RuleType.InsertionPoint) return undefined
 
-  if (rule.type === RuleType.Inbound && rule.action === RuleAction.Sniff && !rule.invert) {
+  if (
+    rule.type === RuleType.Inbound &&
+    rule.action === RuleAction.Sniff &&
+    !rule.invert &&
+    !rule.sniffer?.length
+  ) {
     const inbound = profile.inbounds.find((item) => item.id === rule.payload)
     if (inbound?.type === Inbound.Tun || rule.payload === 'tun-in') return 'tun-sniff'
   }
@@ -80,32 +95,35 @@ export const detectManagedRuleKey = (
     return 'hijack-dns'
   }
   if (rule.type === RuleType.ClashMode && !rule.invert && rule.action === RuleAction.Route) {
-    if (rule.payload === ClashMode.Direct) return 'clash-direct'
-    if (rule.payload === ClashMode.Global) return 'clash-global'
+    if (rule.payload === ClashMode.Direct && direct) return 'clash-direct'
+    if (
+      rule.payload === ClashMode.Global &&
+      rule.outbound &&
+      rule.outbound === resolveGlobalOutboundRef(profile)
+    )
+      return 'clash-global'
   }
   if (
     rule.type === RuleType.Network &&
     !rule.invert &&
     rule.payload.toLowerCase() === 'icmp' &&
-    rule.action === RuleAction.Route
+    direct
   ) {
     return 'icmp-direct'
   }
-  if (rule.type === RuleType.Protocol && !rule.invert && rule.payload.toLowerCase() === 'quic') {
-    if (rule.action === RuleAction.Reject) return 'quic-block'
-    if (rule.action === RuleAction.Route) {
-      const target = profile.outbounds.find((o) => o.id === rule.outbound)
-      if (target && (getOutboundRole(target) === 'block' || target.type === Outbound.Block)) {
-        return 'quic-block'
-      }
-      if (rule.outbound === Outbound.Block) return 'quic-block'
-    }
-  }
+  if (
+    rule.type === RuleType.Protocol &&
+    !rule.invert &&
+    rule.payload.toLowerCase() === 'quic' &&
+    block
+  )
+    return 'quic-block'
   if (rule.type === RuleType.RuleSet && !rule.invert && !rule.payload.includes(',')) {
-    const tag = rulesetTagForPayload(profile.route.rule_set, rule.payload).toLowerCase()
-    if (tag === 'category-ads' || tag.includes('category-ads')) return 'ads-block'
-    if (tag === 'geosite-private') return 'private-geosite'
-    if (tag === 'geoip-private') return 'private-geoip'
+    const source = profile.route.rule_set.find((item) => item.id === rule.payload)
+    if (!source || source.type !== RulesetType.Remote) return undefined
+    if (block && source.url === RULESET_URL_BY_TAG['Category-Ads']) return 'ads-block'
+    if (direct && source.url === RULESET_URL_BY_TAG['GeoSite-Private']) return 'private-geosite'
+    if (direct && source.url === RULESET_URL_BY_TAG['GeoIP-Private']) return 'private-geoip'
   }
   return undefined
 }
@@ -245,17 +263,23 @@ const PREAMBLE_ORDER: App.ManagedRuleKey[] = [
   'clash-global',
 ]
 
-const resolveDirectOutboundRef = (profile: App.Profile): string | undefined =>
+const resolveDirectOutboundRef = (
+  profile: Pick<App.Profile, 'outbounds' | 'native' | 'primary_proxy_outbound'>,
+): string | undefined =>
   findRoleOutbound(profile.outbounds, 'direct')?.id ||
   profile.outbounds.find((o) => o.type === Outbound.Direct)?.id ||
   profile.native?.outbounds?.find((o) => o.type === Outbound.Direct)?.tag
 
-const resolveBlockOutboundRef = (profile: App.Profile): string | undefined =>
+const resolveBlockOutboundRef = (
+  profile: Pick<App.Profile, 'outbounds' | 'native' | 'primary_proxy_outbound'>,
+): string | undefined =>
   findRoleOutbound(profile.outbounds, 'block')?.id ||
   profile.outbounds.find((o) => o.type === Outbound.Block)?.id ||
   profile.native?.outbounds?.find((o) => o.type === Outbound.Block)?.tag
 
-const resolveGlobalOutboundRef = (profile: App.Profile): string | undefined =>
+const resolveGlobalOutboundRef = (
+  profile: Pick<App.Profile, 'outbounds' | 'native' | 'primary_proxy_outbound'>,
+): string | undefined =>
   findRoleOutbound(profile.outbounds, 'global')?.id ||
   getPrimaryProxyOutbound(profile)?.id ||
   profile.outbounds[0]?.id
@@ -422,10 +446,32 @@ export const setManagedToggle = (
   }
 }
 
-const isPresetGeoRule = (rule: App.Rule, ruleSet: App.ProfileRuleSet[]) => {
-  if (rule.type !== RuleType.RuleSet || rule.invert || rule.payload.includes(',')) return false
-  const tag = rulesetTagForPayload(ruleSet, rule.payload).toLowerCase()
-  return tag === 'geosite-cn' || tag === 'geoip-cn' || tag === 'geolocation-!cn'
+const isPresetGeoRule = (rule: App.Rule, profile: App.Profile) => {
+  if (
+    rule.type !== RuleType.RuleSet ||
+    rule.invert ||
+    rule.payload.includes(',') ||
+    rule.action !== RuleAction.Route ||
+    rule.service_dns_server_id ||
+    !rule.outbound
+  )
+    return false
+  const source = profile.route.rule_set.find((entry) => entry.id === rule.payload)
+  if (!source || source.type !== RulesetType.Remote) return false
+  const tag = ['GeoSite-CN', 'GeoIP-CN', 'GeoLocation-!CN'].find(
+    (key) => RULESET_URL_BY_TAG[key] === source.url,
+  )
+  if (!tag) return false
+  if (rule.preset_rule)
+    return rule.preset_rule.ruleset === rule.payload && rule.preset_rule.outbound === rule.outbound
+  // Older templates have no provenance. Recognize the complete default,
+  // including source and target, before a preset change can remove it.
+  return (
+    source.tag === tag &&
+    (tag === 'GeoLocation-!CN'
+      ? rule.outbound === getPrimaryProxyOutbound(profile)?.id
+      : rule.outbound === resolveDirectOutboundRef(profile))
+  )
 }
 
 export const detectProfilePreset = (profile: App.Profile): App.ProfilePreset => {
@@ -457,29 +503,26 @@ export const applyProfilePreset = (profile: App.Profile, preset: App.ProfilePres
   const fallback = findRoleOutbound(profile.outbounds, 'fallback')
 
   // Remove only the previous preset's CN / !CN geo rules; keep custom user rules intact.
-  profile.route.rules = profile.route.rules.filter(
-    (rule) => !isPresetGeoRule(rule, profile.route.rule_set),
-  )
+  profile.route.rules = profile.route.rules.filter((rule) => !isPresetGeoRule(rule, profile))
 
   const directId = resolveDirectOutboundRef(profile)
   const proxyId = primary?.id || profile.outbounds[0]?.id || DefaultOutboundIds.Select
+  const presetRule = (ruleset: string, outbound: string): App.Rule => ({
+    ...DefaultRouteRule(),
+    type: RuleType.RuleSet,
+    payload: ruleset,
+    outbound,
+    preset_rule: { ruleset, outbound },
+  })
 
   if (preset === 'bypass-cn') {
     if (directId) {
       const gsCn = ensureBuiltinRemoteRuleset(profile, 'GeoSite-CN')
       const giCn = ensureBuiltinRemoteRuleset(profile, 'GeoIP-CN')
-      profile.route.rules.push(
-        { ...DefaultRouteRule(), type: RuleType.RuleSet, payload: gsCn.id, outbound: directId },
-        { ...DefaultRouteRule(), type: RuleType.RuleSet, payload: giCn.id, outbound: directId },
-      )
+      profile.route.rules.push(presetRule(gsCn.id, directId), presetRule(giCn.id, directId))
     }
     const notCn = ensureBuiltinRemoteRuleset(profile, 'GeoLocation-!CN')
-    profile.route.rules.push({
-      ...DefaultRouteRule(),
-      type: RuleType.RuleSet,
-      payload: notCn.id,
-      outbound: proxyId,
-    })
+    profile.route.rules.push(presetRule(notCn.id, proxyId))
     if (fallback && primary) {
       setInitialOutboundTarget(fallback, primary.id, primary.tag)
       profile.route.final = fallback.id
@@ -488,12 +531,7 @@ export const applyProfilePreset = (profile: App.Profile, preset: App.ProfilePres
     }
   } else if (preset === 'proxy-list') {
     const notCn = ensureBuiltinRemoteRuleset(profile, 'GeoLocation-!CN')
-    profile.route.rules.push({
-      ...DefaultRouteRule(),
-      type: RuleType.RuleSet,
-      payload: notCn.id,
-      outbound: proxyId,
-    })
+    profile.route.rules.push(presetRule(notCn.id, proxyId))
     if (fallback && direct) {
       setInitialOutboundTarget(fallback, direct.id, direct.tag)
       profile.route.final = fallback.id

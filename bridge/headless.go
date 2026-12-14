@@ -91,8 +91,13 @@ func RunHeadless(ctx context.Context, assets embed.FS, app *App, options Headles
 
 	auth := &headlessAuth{token: token}
 	lifetime, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go auth.sweep(lifetime)
+	var maintenance sync.WaitGroup
+	maintenance.Go(func() { auth.sweep(lifetime) })
+	maintenance.Go(func() { app.monitorCoreLog(lifetime) })
+	defer func() {
+		cancel()
+		maintenance.Wait()
+	}()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /__webui/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -280,7 +285,7 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 		return a.upgradeRPC(req)
 	case "CopyFile", "Download", "Exec", "ExecBackground", "ApplyCoreCandidate", "StopOwnedCore",
 		"KillProcess", "MakeDir", "MoveFile", "CommitSubscriptionBatch", "RefreshSubscriptionUsage",
-		"UpdateSubscriptionSettings", "ReloadScheduledTaskWorker", "RemoveFile", "RestartApp",
+		"UpdateSubscriptionSettings", "ReloadScheduledTaskWorker", "RemoveFile", "ReleaseResourceCache", "RestartApp",
 		"RunScheduledTaskWorker", "UnzipGZFile", "UnzipTarGZFile", "UnzipZIPFile", "WriteFile":
 		if !a.maintenance.TryRLock() {
 			return nil, errors.New("core maintenance in progress")
@@ -303,7 +308,12 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 		coreStartMu.Unlock()
 		_, pending := os.Stat(resolvePath(applyJournal))
 		_, upgrade := os.Stat(resolvePath("data/.core-upgrade/pending.json"))
-		return map[string]bool{"recoveredUpgrade": a.Headless != nil && a.Headless.recoveredUpgrade, "running": running, "worker": a.taskWorker().info().Available, "recovery": !os.IsNotExist(pending) || !os.IsNotExist(upgrade)}, nil
+		info := a.taskWorker().info()
+		return map[string]bool{
+			"recoveredUpgrade": a.Headless != nil && a.Headless.recoveredUpgrade,
+			"running":          running, "worker": info.NodeReady, "scheduler": info.Available,
+			"recovery": !os.IsNotExist(pending) || !os.IsNotExist(upgrade),
+		}, nil
 	case "AbsolutePath":
 		var value string
 		if err := decodeRPCArgs(req.Args, &value); err != nil {
@@ -353,6 +363,12 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 			if err := checkCoreRecovery(); err != nil {
 				return nil, err
 			}
+			if options.Candidate != nil {
+				return a.startStagedCore(executable, args, outEvent, endEvent, options)
+			}
+		}
+		if options.Candidate != nil {
+			return nil, errors.New("invalid staged core request")
 		}
 		return a.ExecBackground(executable, args, outEvent, endEvent, options), nil
 	case "FileExists":
@@ -462,11 +478,21 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 			return nil, err
 		}
 		return a.GetScheduledTaskWorkerLogs(), nil
-	case "ClaimLocalTask":
+	case "PreviewScheduledTask":
+		var task scheduledTaskConfig
+		var saved bool
+		if err := decodeRPCArgs(req.Args, &task, &saved); err != nil {
+			return nil, err
+		}
+		return a.taskWorker().previewScheduledTask(task, saved)
+	case "ClaimLocalTask", "ClaimLocalTaskSnapshot":
 		var id, spec string
 		var occurrence int64
 		if err := decodeRPCArgs(req.Args, &id, &spec, &occurrence); err != nil {
 			return nil, err
+		}
+		if req.Method == "ClaimLocalTaskSnapshot" {
+			return a.taskWorker().claimLocalTaskSnapshot(id, spec, occurrence)
 		}
 		return a.taskWorker().claimLocalTask(id, spec, occurrence)
 	case "RecordScheduledTaskLog":
@@ -590,6 +616,12 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 			return nil, err
 		}
 		return a.ReloadScheduledTaskWorker(), nil
+	case "ReleaseResourceCache":
+		var path, digest, localSource string
+		if err := decodeRPCArgs(req.Args, &path, &digest, &localSource); err != nil {
+			return nil, err
+		}
+		return nil, releaseResourceCache(path, digest, localSource)
 	case "RemoveFile":
 		var value string
 		if err := decodeRPCArgs(req.Args, &value); err != nil {

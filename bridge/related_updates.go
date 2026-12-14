@@ -43,11 +43,11 @@ func subscriptionCacheAccess(next []byte, expected map[string]string) (cacheAcce
 	for _, s := range old {
 		byID[s.ID] = s
 		access.read[s.Path] = true
-		owners[resolvePath(s.Path)]++
+		owners[resourcePathKey(s.Path)]++
 		if s.Type == "File" && next != nil {
 			access.read[s.URL] = true
 			if resolvePath(s.URL) != resolvePath(s.Path) {
-				owners[resolvePath(s.URL)]++
+				owners[resourcePathKey(s.URL)]++
 			}
 		}
 	}
@@ -67,10 +67,11 @@ func subscriptionCacheAccess(next []byte, expected map[string]string) (cacheAcce
 		}
 		dest := resolvePath(s.Path)
 		prev, exists := byID[s.ID]
-		same := exists && prev.Path == s.Path && owners[dest] == 1
+		key := resourcePathKey(dest)
+		same := exists && prev.Path == s.Path && owners[key] == 1
 		processed := exists && prev.Type == "File" && prev.URL == prev.Path && s.Path == processedSubscriptionPath(prev.ID, prev.URL)
 		created := !exists && expected[s.Path] == "missing"
-		if same || ((processed || created) && owners[dest] == 0 && validBatchDestination(dest)) {
+		if same || ((processed || created) && owners[key] == 0 && validBatchDestination(dest)) {
 			access.read[s.Path] = true
 			access.write[s.Path] = true
 		}
@@ -90,7 +91,13 @@ func prepareRelatedUpdates(root string, data []byte, opts IOOptions) ([]fileUpda
 		return nil, invalid
 	}
 	expected := opts.ExpectedRevisions
-	metadata := func(p string) bool { return p == subscribesFilePath || p == nodeGroupsMetadata }
+	// A deletion with no visible references still depends on the version
+	// of profiles the editor inspected. It must not rewrite that file.
+	checkProfiles := subs || root == resolvePath(nodeGroupsMetadata) || root == resolvePath(rulesetsFilePath)
+	metadata := func(p string) bool {
+		return p == subscribesFilePath || p == nodeGroupsMetadata || (profile && p == rulesetsFilePath) ||
+			(checkProfiles && p == profilesFilePath)
+	}
 	var next []byte
 	if subs {
 		next = data
@@ -126,6 +133,7 @@ func prepareRelatedUpdates(root string, data []byte, opts IOOptions) ([]fileUpda
 			return nil, err
 		}
 	}
+	var targets []string
 	files := make([]fileUpdate, 0, len(opts.Related))
 	seen := map[string]bool{root: true}
 	for _, f := range opts.Related {
@@ -135,11 +143,15 @@ func prepareRelatedUpdates(root string, data []byte, opts IOOptions) ([]fileUpda
 		}
 		seen[dest] = true
 		if metadata(f.Path) {
-			if !profile && (f.Path != nodeGroupsMetadata || expected[f.Path] == "") {
+			if (!profile && (f.Path != nodeGroupsMetadata || expected[f.Path] == "")) ||
+				(f.Path == rulesetsFilePath && expected[f.Path] == "") {
 				return nil, invalid
 			}
-		} else if !caches.write[f.Path] || expected[f.Path] == "" || dest == resolvePath(profilesFilePath) || dest == resolvePath(subscribesFilePath) || dest == resolvePath(nodeGroupsMetadata) {
-			return nil, invalid
+		} else {
+			if !caches.write[f.Path] || expected[f.Path] == "" {
+				return nil, invalid
+			}
+			targets = append(targets, dest)
 		}
 		content := []byte(f.Content)
 		if f.Stage != "" {
@@ -162,6 +174,9 @@ func prepareRelatedUpdates(root string, data []byte, opts IOOptions) ([]fileUpda
 			}
 		}
 		files = append(files, fileUpdate{dest, content})
+	}
+	if err := checkResourceTargets(subscribesFilePath, targets...); err != nil {
+		return nil, err
 	}
 	return files, nil
 }

@@ -6,6 +6,7 @@ import { FileExists, ReadFile } from '@/bridge'
 import { EmptyRuleSet } from '@/constant/kernel'
 import { useFormDraft } from '@/hooks/useFormDraft'
 import { useRulesetsStore } from '@/stores'
+import { revisionOf } from '@/stores/resourceVersions'
 import { deepClone, message } from '@/utils'
 
 import Button from '@/components/Button/index.vue'
@@ -18,6 +19,7 @@ const props = defineProps<Props>()
 
 const loading = ref(false)
 const ready = ref(false)
+let revision: string
 const loadError = ref('')
 const ruleset = ref<App.RuleSet>()
 const rulesetContent = ref<string>('')
@@ -33,7 +35,10 @@ const handleSave = async () => {
   if (!ruleset.value || !ready.value || loading.value) return
   loading.value = true
   try {
-    await rulesetsStore.saveLocalRuleset(ruleset.value.id, rulesetContent.value)
+    await rulesetsStore.saveLocalRuleset(ruleset.value.id, rulesetContent.value, {
+      path: ruleset.value.path,
+      revision,
+    })
     await handleSubmit()
   } catch (error: any) {
     message.error(error)
@@ -59,6 +64,7 @@ const initContent = async () => {
     } else {
       rulesetContent.value = await ReadFile(r.path)
     }
+    revision = revisionOf(exists ? rulesetContent.value : undefined)
     ready.value = true
     resetBaseline()
   } catch (error: any) {

@@ -146,7 +146,14 @@ const clearLogs = async () => {
       </Button>
     </div>
 
-    <Table v-else :columns="columns" :data-source="filteredLogs" sort="startTime" class="mt-8">
+    <Table
+      v-else
+      :columns="columns"
+      :data-source="filteredLogs"
+      row-key="_rowKey"
+      sort="startTime"
+      class="mt-8"
+    >
       <template #result="{ record }">
         <div v-if="record.application" class="text-left text-12 mb-6">
           {{ t('subscribes.apply.' + record.application.state) }} ·

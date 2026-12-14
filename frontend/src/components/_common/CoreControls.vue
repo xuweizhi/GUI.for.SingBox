@@ -161,6 +161,12 @@ const handleShowSettings = () => {
       @change="handleSwitchProfile"
     />
     <template v-if="kernelApiStore.running">
+      <div v-if="kernelApiStore.controllerError" role="alert" class="text-danger">
+        {{ t('common.controllerUnavailable') }}
+        <Button size="small" @click="kernelApiStore.syncManagedCore()">{{
+          t('common.retry')
+        }}</Button>
+      </div>
       <div v-if="coreVersion || startedAt" class="text-secondary text-12 flex flex-wrap gap-8">
         <span v-if="coreVersion">sing-box {{ coreVersion }}</span>
         <span v-if="startedAt">{{ t('workspace.uptime') }} {{ uptime }}</span>

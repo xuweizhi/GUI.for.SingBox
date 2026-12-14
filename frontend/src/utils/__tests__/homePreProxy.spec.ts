@@ -136,6 +136,16 @@ describe('home pre-proxy quick selection helpers', () => {
     expect(profile.outbounds.some((o) => o.id === HOME_PRE_PROXY_OUTBOUND_ID)).toBe(false)
   })
 
+  it('keeps the managed selector when a native node still uses it as a detour', () => {
+    const profile = createProfile()
+    applyHomePreProxyNode(profile, { subscriptions: [], preProxyLabel: 'Relay' })
+    profile.native = { outbounds: [{ type: 'socks', tag: 'native', detour: 'Relay' }] }
+    clearHomePreProxy(profile)
+
+    expect(profile.outbounds.find((o) => o.id === 'outbound-select')?.pre_proxy).toBe('')
+    expect(profile.outbounds.find((o) => o.id === HOME_PRE_PROXY_OUTBOUND_ID)?.tag).toBe('Relay')
+  })
+
   it('resolves active pre-proxy states for direct, active node, and node-group via-chain', () => {
     const profile = createProfile()
     const select = profile.outbounds.find((o) => o.id === 'outbound-select')!

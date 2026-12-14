@@ -7,12 +7,14 @@ import { DnsServerTypeOptions } from '@/constant/kernel'
 import { DefaultDnsServer } from '@/constant/profile'
 import { DnsServer } from '@/enums/kernel'
 import { useBool } from '@/hooks'
+import { useKeyValidation } from '@/hooks/useKeyValidation'
 import { confirm, deepClone, generateDnsServerURL, message } from '@/utils'
+import { dnsReferences } from '@/utils/profileReferences'
 
 import Tag from '@/components/Tag/index.vue'
 
 interface Props {
-  routeRules?: App.Rule[]
+  profile: App.Profile
   outboundOptions: { label: string; value: string }[]
   serversOptions: { label: string; value: string }[]
 }
@@ -63,10 +65,30 @@ const handleAdd = () => {
 
 defineExpose({ handleAdd })
 
+const discardedFields = computed(() => {
+  const server = props.profile.native?.dnsServers?.find((s) => s._gui_id === fields.value.id)
+  if (!server || !server.type || server.type === fields.value.type) return []
+  const shared = ['_gui_id', 'type', 'tag', 'server', 'server_port', 'detour', 'domain_resolver']
+  const removed = Object.keys(server).filter((key) => !shared.includes(key))
+  if (typeof server.domain_resolver === 'object') removed.push('domain_resolver.*')
+  return removed
+})
+
+const keyError = useKeyValidation()
 const handleAddEnd = () => {
+  const error = keyError()
+  if (error) {
+    message.warn(t(error))
+    return false
+  }
   fields.value.tag = fields.value.tag.trim()
   if (!fields.value.tag) {
     message.warn('workspace.required')
+    return false
+  }
+  const duplicate = model.value.findIndex((s, i) => i !== serverId && s.tag === fields.value.tag)
+  if (duplicate >= 0) {
+    message.warn(t('profileSimple.duplicateTag', [fields.value.tag, `dns[${duplicate}]`]))
     return false
   }
   if (isSupportServerAndPort.value && !fields.value.server.trim()) {
@@ -89,7 +111,14 @@ const handleEdit = (index: number) => {
 const handleDeleteRule = async (index: number) => {
   const server = model.value[index]
   if (!server) return
-  const linked = props.routeRules?.filter((r) => r.service_dns_server_id === server.id) ?? []
+  const refs = dnsReferences(props.profile).filter(
+    (ref) => ref.id === server.id && !ref.path.endsWith('.service_dns_server_id'),
+  )
+  if (refs.length) {
+    message.error(t('profileSimple.inUse', [server.tag, refs.map((r) => r.path).join(', ')]))
+    return
+  }
+  const linked = props.profile.route.rules.filter((r) => r.service_dns_server_id === server.id)
   if (linked.length) {
     try {
       await confirm(
@@ -175,6 +204,9 @@ const renderServer = (server: App.DnsServerConfig) => {
         {{ t('kernel.dns.type.name') }}
         <Select v-model="fields.type" :options="DnsServerTypeOptions" />
       </div>
+      <p v-if="discardedFields.length" role="alert" class="text-[var(--warning-color)]">
+        {{ t('profileSimple.protocolFields', [discardedFields.join(', ')]) }}
+      </p>
       <div class="form-item">
         {{ t('kernel.dns.tag') }}
         <Input v-model="fields.tag" autofocus />

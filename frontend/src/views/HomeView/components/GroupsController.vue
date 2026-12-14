@@ -256,6 +256,7 @@ const applyResult = (result: LatencyResult, owner?: symbol) => {
 }
 
 const taskOptions = (nodes: string[]) => ({
+  probeContext: health.probeContext,
   nodes,
   url: appSettings.app.kernel.testUrl || DefaultTestURL,
   timeout: appSettings.app.kernel.testTimeout || DefaultTestTimeout,

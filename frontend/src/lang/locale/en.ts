@@ -147,8 +147,10 @@ export default {
     active: 'In progress',
     failures: '{0} failed',
     details: 'Details',
-    worker: 'Worker available',
-    degraded: 'Worker unavailable',
+    scheduler: 'Scheduler running',
+    schedulerStopped: 'Scheduler stopped',
+    worker: 'Node.js worker available',
+    degraded: 'Node.js worker unavailable',
     policy:
       'Sessions expire after 7 idle days, 30 days total, or service restart. Signing out does not rotate the admin token.',
     refresh: 'Refresh',
@@ -314,6 +316,7 @@ export default {
     autoSaved: 'Changes saved automatically',
     usedBy: 'Used by {0}',
     missingProfile: 'Profile unavailable',
+    reviewSection: 'Check {0}',
     validationOk: 'Configuration ready',
     general: 'General & appearance',
     core: 'Core & network',
@@ -363,6 +366,10 @@ export default {
     },
   },
   common: {
+    editConflict:
+      'This field changed in another session. Copy your draft and reload before saving.',
+    updateSummary: 'Updates finished. {0} succeeded, {1} failed.',
+    invalidKey: 'Enter a valid, non-empty key and a valid value.',
     duplicateKey: 'Each key must be unique.',
     grid: 'Grid',
     list: 'List',
@@ -436,6 +443,7 @@ export default {
     showPassword: 'Show password',
     hidePassword: 'Hide password',
     commandPalette: 'Command Palette',
+    controllerUnavailable: 'The core process is running, but the controller is unreachable.',
     coreRunning: 'Core running',
     coreStopped: 'Core stopped',
     activeProfile: 'Active profile',
@@ -989,6 +997,17 @@ export default {
     all: 'All',
   },
   profileSimple: {
+    detachSources: 'These members will no longer follow subscription or group updates.\n{0}',
+    lostFields: 'The following fields change or disappear during generation. Save anyway?\n{0}',
+    duplicateTag: 'Duplicate tag “{0}”. Check {1}.',
+    emptyTag: 'Enter a tag for {1}.',
+    missingReference: 'Choose a new target for {1}. “{0}” is missing.',
+    ambiguousReference: 'Several targets match “{0}”. Check {1}.',
+    inUse: 'Replace or remove references to “{0}” in these fields first. {1}',
+    protocolFields:
+      'Changing the protocol omits these native settings from the generated configuration. {0}',
+    clearReferences:
+      'Deletion clears these settings or rules. Connections may use the default outbound. Cancel and edit the profile first to choose a different outbound.\n{0}',
     serviceDns: 'Service DNS',
     inheritDns: 'Inherit profile',
     invalidServiceDns:
@@ -1298,6 +1317,7 @@ export default {
       preProxyUseAllNodes: 'Use all subscription nodes',
       preProxyRemoveConfig: 'Remove pre-proxy config',
       preProxyCurrentExit: 'Current exit',
+      preProxyMismatch: 'Could not verify the selected pre-proxy. Refresh and retry.',
       preProxyApplied: 'Pre-proxy applied',
       preProxyCleared: 'Pre-proxy disabled',
       preProxyDirectMemberConflict:
@@ -1420,6 +1440,8 @@ export default {
     },
   },
   subscribe: {
+    ambiguousCache:
+      'Duplicate or inconsistent node data. Correct it in the subscription source editor first.',
     duplicateNodeTag: 'A node with the tag {0} already exists.',
     preferOutboundDns: 'Use subscription DNS for nodes',
     outboundDnsHint:
@@ -1734,6 +1756,11 @@ export default {
     'run::script': 'Run Script',
   },
   scheduledtasks: {
+    backend: 'Server',
+    browser: 'Keep this page open',
+    serverZone: 'Scheduled on the server in {0}. Times shown in {1}.',
+    browserZone: 'Scheduled in the browser in {0}. Keep this page open.',
+    unavailable: 'The server scheduler does not manage this task.',
     select: 'Select Scheduled Tasks',
     logs: 'Logs',
     name: 'Plugin',

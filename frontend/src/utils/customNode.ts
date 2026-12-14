@@ -1,5 +1,7 @@
 import { normalizeSubscriptionProxies } from '@/utils/subscriptionConvert'
 
+import { equal } from './mergeEdits'
+
 export type CustomNodeProtocol =
   | 'socks'
   | 'http'
@@ -37,6 +39,7 @@ export interface CustomNodeDraft {
   obfsType: string
   obfsPassword: string
   extra?: Recordable
+  original?: { raw: Recordable; modeled: Recordable }
 }
 
 export type CustomNodeParseResult =
@@ -253,6 +256,8 @@ export const outboundToCustomNodeDraft = (outbound: Recordable): CustomNodeDraft
     draft.obfsPassword = String(outbound.obfs.password || '')
   }
 
+  const modeled = buildNodeFields(draft)
+  if (modeled.ok) draft.original = { raw: outbound, modeled: modeled.outbound }
   return draft
 }
 
@@ -301,7 +306,9 @@ export const parseCustomNodeUri = (rawUri: string): CustomNodeParseResult => {
       draft.security = String(payload.scy || 'auto')
       draft.tlsEnabled = payload.tls === 'tls' || payload.tls === true
       draft.sni = String(payload.sni || payload.host || '').trim()
-      draft.insecure = Boolean(payload.skipCertVerify)
+      const skip = payload.skipCertVerify
+      draft.insecure =
+        skip === true || skip === 1 || (typeof skip === 'string' && isTruthyParam(skip))
       draft.utlsFingerprint = String(payload.fp || '').trim()
       draft.transportType = normalizeTransport(payload.net)
       draft.transportPath = String(payload.path || '').trim()
@@ -436,7 +443,7 @@ export const parseCustomNodeUri = (rawUri: string): CustomNodeParseResult => {
     draft.insecure = isTruthyParam(params.get('allowInsecure') || params.get('insecure'))
     draft.utlsFingerprint = params.get('fp') || ''
     draft.transportType = normalizeTransport(params.get('type'))
-    draft.transportPath = safeDecode(params.get('path') || '')
+    draft.transportPath = params.get('path') || ''
     draft.transportHost = params.get('host') || ''
     draft.grpcServiceName = params.get('serviceName') || ''
     draft.tag = tag || suggestNodeTag(draft)
@@ -459,7 +466,7 @@ export const parseCustomNodeUri = (rawUri: string): CustomNodeParseResult => {
       draft.realityShortId = params.get('sid') || ''
     }
     draft.transportType = normalizeTransport(params.get('type'))
-    draft.transportPath = safeDecode(params.get('path') || '')
+    draft.transportPath = params.get('path') || ''
     draft.transportHost = params.get('host') || ''
     draft.grpcServiceName = params.get('serviceName') || ''
     draft.tag = tag || suggestNodeTag(draft)
@@ -524,7 +531,7 @@ export const parseCustomNodeUriWithFallback = async (
   }
 }
 
-export const buildSingBoxOutbound = (draft: CustomNodeDraft): CustomNodeBuildResult => {
+const buildNodeFields = (draft: CustomNodeDraft): CustomNodeBuildResult => {
   const tag = draft.tag.trim()
   if (!tag) return { ok: false, field: 'tag', error: 'workspace.required' }
 
@@ -643,4 +650,40 @@ export const buildSingBoxOutbound = (draft: CustomNodeDraft): CustomNodeBuildRes
   }
 
   return { ok: true, outbound }
+}
+
+const isObject = (value: unknown): value is Recordable =>
+  !!value && typeof value === 'object' && !Array.isArray(value)
+
+// Compare the form with its initial projection, then apply only user edits to
+// the raw node. Unchanged defaults, omitted fields and nested options survive.
+function applyNodeChanges(raw: Recordable, before: Recordable, after: Recordable): Recordable {
+  if (before.type !== after.type) return after
+  const result = { ...raw }
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (equal(before[key], after[key])) continue
+    if (key === 'Host') delete result.host
+    if (!Object.hasOwn(after, key)) {
+      if (key === 'headers' && isObject(raw.headers)) {
+        const headers = applyNodeChanges(raw.headers, before.headers, {})
+        if (Object.keys(headers).length) {
+          result.headers = headers
+          continue
+        }
+      }
+      delete result[key]
+    } else if (isObject(raw[key]) && isObject(after[key])) {
+      result[key] = applyNodeChanges(raw[key], before[key] ?? {}, after[key])
+    } else {
+      result[key] = after[key]
+    }
+  }
+  return result
+}
+
+export const buildSingBoxOutbound = (draft: CustomNodeDraft): CustomNodeBuildResult => {
+  const built = buildNodeFields(draft)
+  if (!built.ok || !draft.original) return built
+  const { raw, modeled } = draft.original
+  return { ok: true, outbound: applyNodeChanges(raw, modeled, built.outbound) }
 }

@@ -5,8 +5,13 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value)
 
 // Only labels may be added to a core error. Never include node objects or their credentials.
-const safeLabel = (value: unknown) =>
-  typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 160) : undefined
+const safeLabel = (value: unknown) => {
+  if (typeof value !== 'string') return undefined
+  return Array.from(value.slice(0, 160), (char) => {
+    const code = char.charCodeAt(0)
+    return code < 32 || code === 127 ? ' ' : char
+  }).join('')
+}
 
 const getNodes = (config: unknown, kind: NodeKind): unknown[] =>
   isRecord(config) && Array.isArray(config[kind]) ? config[kind] : []

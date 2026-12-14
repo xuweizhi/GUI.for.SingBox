@@ -26,6 +26,7 @@ import {
   message,
   modal,
 } from '@/utils'
+import { reportUpdates } from '@/utils/batchFeedback'
 import { removeUnusedResourceCache } from '@/utils/configPersistence'
 import { profileUsesSubscription } from '@/utils/nodeGroup'
 import { skipReason } from '@/utils/subscriptionBatch'
@@ -243,8 +244,7 @@ const handleUpdateSubs = async () => {
   if (updatingAll.value || subscribeStore.subscribes.some((item) => item.updating)) return
   updatingAll.value = true
   try {
-    await subscribeStore.updateSubscribes({ throwOnFailure: true })
-    message.success('common.success')
+    reportUpdates(await subscribeStore.updateSubscribes())
   } catch (error: any) {
     console.error('updateSubscribes: ', error)
     message.error(error.message || error)

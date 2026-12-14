@@ -16,6 +16,7 @@ import {
   useSubscribesStore,
 } from '@/stores'
 
+import { equal } from './mergeEdits'
 import { resolveNodeGroup } from './nodeGroup'
 import { createTextMatcher, deepAssign, deepClone, sampleID } from './others'
 import { getOutboundRole, getPrimaryProxyOutbound } from './outboundPolicy'
@@ -112,14 +113,56 @@ const simpleRuleType = (raw: Recordable, dns: boolean) => {
   return type
 }
 
-const buildTagIdMapping = (prefix: string, arr?: Recordable[]): Recordable<string> => {
-  if (!arr) return {}
-  return arr.reduce((p, c, i) => ((p[c.tag] = prefix + i), p), {})
+const buildTagIdMapping = (
+  prefix: string,
+  entries: Recordable[] = [],
+  originals: { tag: string; id: string }[] = [],
+  nativeTags: string[] = [],
+): Recordable<string> => {
+  const ids: Recordable<string> = Object.create(null)
+  const reserved = new Set([...originals.map(({ id }) => id), ...nativeTags])
+  const native = new Set(nativeTags)
+  const retained = new Map(originals.map(({ tag, id }) => [tag, id]))
+  const used = new Set<string>()
+  for (const [index, entry] of entries.entries()) {
+    const tag = entry.tag
+    if (tag && Object.hasOwn(ids, tag)) throw new Error('Duplicate tag: ' + tag)
+    const previous = retained.get(tag)
+    let id = native.has(tag) ? tag : previous && !native.has(previous) ? previous : undefined
+    if (!id || used.has(id)) {
+      let sequence = index
+      while (reserved.has(prefix + sequence) || used.has(prefix + sequence)) sequence++
+      id = prefix + sequence
+    }
+    ids[tag] = id
+    used.add(id)
+  }
+  return ids
+}
+
+// A disabled rule or insertion point has no JSON row. Restore it near the
+// same active rows without assigning its ID to a newly imported rule.
+function keepHiddenRules<T extends { enable: boolean; type: string; id: string }>(
+  edited: T[],
+  original?: T[],
+) {
+  if (!original?.length) return edited
+  const hidden = (rule: T) => !rule.enable || rule.type === RouteRuleType.InsertionPoint
+  const used = new Set(original.filter(hidden).map(({ id }) => id))
+  for (const rule of edited) {
+    if (used.has(rule.id)) rule.id = sampleID()
+    used.add(rule.id)
+  }
+  original.forEach((rule, index) => {
+    if (hidden(rule)) edited.splice(index, 0, deepClone(rule))
+  })
+  return edited
 }
 
 const asList = (value: string | string[]) => (Array.isArray(value) ? value : [value])
 
-const hasUnmodeledTargets = (config: Recordable, profile: App.Profile) => {
+const hasUnmodeledTargets = (config: Recordable, profile: App.Profile, generated: Set<string>) => {
+  const editable = (config.dns?.servers ?? []).filter((s: Recordable) => !generated.has(s.tag))
   const outboundTags = new Set(
     [
       ...profile.outbounds,
@@ -127,21 +170,21 @@ const hasUnmodeledTargets = (config: Recordable, profile: App.Profile) => {
       ...(profile.native?.endpoints || []),
     ].map((entry) => entry.tag),
   )
-  const dnsTags = new Set([
-    SystemDnsResolverTag,
-    ...profile.dns.servers.map((entry) => entry.tag),
-    ...(profile.native?.dnsServers || [])
-      .filter((entry) => !entry._gui_id)
-      .map((entry) => entry.tag),
-  ])
+  const dnsTags = new Set([SystemDnsResolverTag, ...editable.map((entry: Recordable) => entry.tag)])
   const resolver = config.route?.default_domain_resolver
   const outboundRefs = [
+    ...editable.map((entry: Recordable) => entry.detour),
     config.route?.final,
     config.experimental?.clash_api?.external_ui_download_detour,
     ...(config.route?.rules || []).map((rule: Recordable) => rule.outbound),
     ...(config.route?.rule_set || []).map((rule: Recordable) => rule.download_detour),
   ]
   const dnsRefs = [
+    ...editable.map((entry: Recordable) =>
+      typeof entry.domain_resolver === 'string'
+        ? entry.domain_resolver
+        : entry.domain_resolver?.server,
+    ),
     config.dns?.final,
     typeof resolver === 'string' ? resolver : resolver?.server,
     ...(config.dns?.rules || []).map((rule: Recordable) => rule.server),
@@ -167,51 +210,61 @@ export const restoreProfile = (
   const template = useProfilesStore().getProfileTemplate()
 
   const { profile, subscriptionIds, baseline } = options
-  // A source/chain can only be reused when every generated dependency still matches.
-  // Otherwise restore the edited graph as native entries, retaining the actual dial path.
+  // Generated resolvers belong to their subscription, not to the DNS form.
+  // Reuse the dynamic graph when a user only edits unrelated DNS servers.
+  const guiDns = new Set(
+    [...(profile?.dns.servers ?? []), ...(profile?.native?.dnsServers ?? [])].map(
+      (server) => server.tag,
+    ),
+  )
+  const dnsServers: Recordable[] = config.dns?.servers ?? []
+  const previousDns: Recordable[] = baseline?.dns?.servers ?? []
+  const generated = new Set(
+    previousDns.filter((server) => !guiDns.has(server.tag)).map((server) => server.tag),
+  )
   const preserveSources =
     !!profile &&
     !!baseline &&
-    !hasUnmodeledTargets(config, profile) &&
-    ['outbounds', 'endpoints'].every(
-      (key) => JSON.stringify(config[key] || []) === JSON.stringify(baseline[key] || []),
-    ) &&
-    JSON.stringify(config.dns?.servers || []) === JSON.stringify(baseline.dns?.servers || [])
+    !hasUnmodeledTargets(config, profile, generated) &&
+    ['outbounds', 'endpoints'].every((key) => equal(config[key] ?? [], baseline[key] ?? [])) &&
+    previousDns
+      .filter((row) => generated.has(row.tag))
+      .every((row) =>
+        equal(
+          row,
+          dnsServers.find((server) => server.tag === row.tag),
+        ),
+      )
+  const preserveDns = preserveSources && equal(dnsServers, previousDns)
+  const editableDns = preserveSources
+    ? dnsServers.filter((item) => !generated.has(item.tag))
+    : dnsServers
   const nativeGraph = !!baseline && !preserveSources
   const rawNodes = [...(config.outbounds || []), ...(config.endpoints || [])]
   const leafNodes = rawNodes.filter(
     (entry) => ![Outbound.Selector, Outbound.Urltest].includes(entry.type),
   )
 
-  const InboundsIds = buildTagIdMapping('in-', config.inbounds)
-  if (profile) {
-    profile.inbounds.forEach((entry) => {
-      if (entry.tag) InboundsIds[entry.tag] = entry.id
-    })
-  }
-  const OutboundsIds = buildTagIdMapping('out-', rawNodes)
-  leafNodes.forEach((entry) => {
-    OutboundsIds[entry.tag] = entry.tag
-  })
-  if (preserveSources)
-    profile!.outbounds.forEach((entry) => {
-      OutboundsIds[entry.tag] = entry.id
-    })
-  const RouteRuleSetIds = buildTagIdMapping('ruleset-', config.route?.rule_set)
-  if (profile) {
-    profile.route.rule_set.forEach((entry) => {
-      if (entry.tag) RouteRuleSetIds[entry.tag] = entry.id
-    })
-  }
-  const DnsServersIds = buildTagIdMapping('dns-', config.dns?.servers)
-  for (const entry of config.dns?.servers || []) {
-    if (!entry.type || (preserveSources && entry.tag === SystemDnsResolverTag))
-      DnsServersIds[entry.tag] = entry.tag
-  }
-  if (preserveSources)
-    profile!.dns.servers.forEach((entry) => {
-      DnsServersIds[entry.tag] = entry.id
-    })
+  const InboundsIds = buildTagIdMapping('in-', config.inbounds, profile?.inbounds)
+  const OutboundsIds = buildTagIdMapping(
+    'out-',
+    rawNodes,
+    profile?.outbounds,
+    leafNodes.map((entry) => entry.tag),
+  )
+  const RouteRuleSetIds = buildTagIdMapping(
+    'ruleset-',
+    config.route?.rule_set,
+    profile?.route.rule_set,
+  )
+  const DnsServersIds = buildTagIdMapping(
+    'dns-',
+    dnsServers,
+    profile?.dns.servers,
+    dnsServers
+      .filter((entry) => !entry.type || (preserveSources && generated.has(entry.tag)))
+      .map((entry) => entry.tag),
+  )
   const restoredOutbounds = preserveSources
     ? deepClone(profile!.outbounds)
     : restoreOutbounds(
@@ -263,7 +316,7 @@ export const restoreProfile = (
     }
   }
 
-  return {
+  const result: App.Profile = {
     id: profile?.id || sampleID(),
     name,
     ...(preserveRouteRules && profile?.preset ? { preset: profile.preset } : {}),
@@ -297,7 +350,7 @@ export const restoreProfile = (
                 ),
             ),
           ),
-          dnsServers: (config.dns?.servers || []).map((server: Recordable) => ({
+          dnsServers: editableDns.map((server) => ({
             ...deepClone(server),
             ...(server.type ? { _gui_id: DnsServersIds[server.tag] } : {}),
           })),
@@ -327,7 +380,7 @@ export const restoreProfile = (
         config.route?.auto_detect_interface ?? template.route.auto_detect_interface,
       find_process: config.route?.find_process ?? template.route.find_process,
       default_interface: config.route?.default_interface ?? template.route.default_interface,
-      final: OutboundsIds[config.route?.final] ?? template.route.final,
+      final: OutboundsIds[config.route?.final] ?? config.route?.final ?? '',
       default_domain_resolver: {
         ...(typeof config.route?.default_domain_resolver === 'object'
           ? config.route.default_domain_resolver
@@ -337,7 +390,11 @@ export const restoreProfile = (
             typeof config.route?.default_domain_resolver === 'string'
               ? config.route.default_domain_resolver
               : config.route?.default_domain_resolver?.server
-          ] ?? template.route.default_domain_resolver.server,
+          ] ??
+          (typeof config.route?.default_domain_resolver === 'string'
+            ? config.route.default_domain_resolver
+            : config.route?.default_domain_resolver?.server) ??
+          '',
         client_subnet:
           config.route?.default_domain_resolver?.client_subnet ??
           template.route.default_domain_resolver.client_subnet,
@@ -352,12 +409,12 @@ export const restoreProfile = (
       disable_cache: config.dns?.disable_cache ?? template.dns.disable_cache,
       disable_expire: config.dns?.disable_expire ?? template.dns.disable_expire,
       independent_cache: config.dns?.independent_cache ?? template.dns.independent_cache,
-      final: DnsServersIds[config.dns?.final] ?? template.dns.final,
+      final: DnsServersIds[config.dns?.final] ?? config.dns?.final ?? '',
       strategy: config.dns?.strategy ?? template.dns.strategy,
       client_subnet: config.dns?.client_subnet ?? template.dns.client_subnet,
-      servers: preserveSources
+      servers: preserveDns
         ? deepClone(profile!.dns.servers)
-        : restoreDnsServers(config.dns?.servers || [], DnsServersIds, OutboundsIds),
+        : restoreDnsServers(editableDns, DnsServersIds, OutboundsIds),
       rules: preserveDnsRules
         ? deepClone(profile!.dns.rules)
         : restoreDnsRules(config.dns?.rules || [], InboundsIds, RouteRuleSetIds, DnsServersIds),
@@ -365,6 +422,16 @@ export const restoreProfile = (
     mixin: profile?.mixin || Defaults.DefaultMixin(),
     script: profile?.script || Defaults.DefaultScript(),
   }
+  if (preserveSources && !preserveDns) {
+    result.native ??= {}
+    result.native.dnsServers = editableDns.map((server) => ({
+      ...deepClone(server),
+      ...(server.type ? { _gui_id: DnsServersIds[server.tag] } : {}),
+    }))
+  }
+  if (!preserveRouteRules) keepHiddenRules(result.route.rules, profile?.route.rules)
+  if (!preserveDnsRules) keepHiddenRules(result.dns.rules, profile?.dns.rules)
+  return result
 }
 
 const restoreExperimental = (raw: Recordable, OutboundsIds: Recordable): App.Experimental => {
@@ -375,7 +442,9 @@ const restoreExperimental = (raw: Recordable, OutboundsIds: Recordable): App.Exp
   delete experimental.cache_file.store_rdrc
   delete experimental.cache_file.rdrc_timeout
   experimental.clash_api.external_ui_download_detour =
-    OutboundsIds[raw?.clash_api?.external_ui_download_detour] || ''
+    OutboundsIds[raw?.clash_api?.external_ui_download_detour] ??
+    raw?.clash_api?.external_ui_download_detour ??
+    ''
   return experimental
 }
 
@@ -438,6 +507,22 @@ const restoreInbounds = (inbounds: Recordable[], InboundsIds: Recordable): App.I
           template.users,
       }
     }
+    const modeled = new Set([
+      'tag',
+      'type',
+      ...(raw.type === Inbound.Tun
+        ? Object.keys(inbound.tun!)
+        : [
+            'listen',
+            'listen_port',
+            'tcp_fast_open',
+            'tcp_multi_path',
+            'udp_fragment',
+            raw.type === Inbound.Direct ? 'network' : 'users',
+          ]),
+    ])
+    const extra = Object.fromEntries(Object.entries(raw).filter(([key]) => !modeled.has(key)))
+    if (Object.keys(extra).length) inbound.native = deepClone(extra)
     return inbound
   })
 }
@@ -649,7 +734,7 @@ const restoreRouteRuleset = (
         ruleset.url = raw.url
       }
       if ('download_detour' in raw) {
-        ruleset.download_detour = OutboundsIds[raw.download_detour]
+        ruleset.download_detour = OutboundsIds[raw.download_detour] ?? raw.download_detour
       }
       if ('update_interval' in raw) {
         ruleset.update_interval = raw.update_interval
@@ -688,7 +773,7 @@ const restoreRouteRules = (
     }
 
     if (RuleAction.Route === rule.action) {
-      rule.outbound = OutboundsIds[raw.outbound]
+      rule.outbound = OutboundsIds[raw.outbound] ?? raw.outbound
     } else if (RuleAction.Reject === rule.action) {
       rule.outbound = 'method' in raw && raw.method ? raw.method : RuleActionReject.Default
     } else if (RuleAction.RouteOptions === rule.action) {
@@ -702,7 +787,7 @@ const restoreRouteRules = (
         rule.strategy = raw.strategy
       }
       if ('server' in raw) {
-        rule.server = DnsServersIds[raw.server]
+        rule.server = DnsServersIds[raw.server] ?? raw.server
       }
     }
     if ('invert' in raw) {
@@ -737,15 +822,14 @@ const restoreDnsServers = (
     ) {
       if (raw.type === DnsServer.Dhcp && 'interface' in raw) server.interface = raw.interface
       if ('detour' in raw) {
-        server.detour = OutboundsIds[raw.detour]
+        server.detour = OutboundsIds[raw.detour] ?? raw.detour
       }
       if ('domain_resolver' in raw) {
-        server.domain_resolver =
-          DnsServersIds[
-            typeof raw.domain_resolver === 'string'
-              ? raw.domain_resolver
-              : raw.domain_resolver?.server
-          ]
+        const resolver =
+          typeof raw.domain_resolver === 'string'
+            ? raw.domain_resolver
+            : raw.domain_resolver?.server
+        server.domain_resolver = DnsServersIds[resolver] ?? resolver
       }
       if (
         [
@@ -822,7 +906,7 @@ const restoreDnsRules = (
 
     if (RuleAction.Route === rule.action) {
       if ('server' in raw) {
-        rule.server = DnsServersIds[raw.server]
+        rule.server = DnsServersIds[raw.server] ?? raw.server
       }
       if ('strategy' in raw) {
         rule.strategy = raw.strategy

@@ -4,7 +4,9 @@ import { useI18n } from 'vue-i18n'
 
 import { useFormDraft } from '@/hooks/useFormDraft'
 import { useNodeGroupsStore, useProfilesStore } from '@/stores'
-import { generateConfig, message, restoreProfile } from '@/utils'
+import { confirm, deepClone, generateConfig, message, restoreProfile } from '@/utils'
+import { equal } from '@/utils/mergeEdits'
+import { detachedMembers, lostConfigPaths } from '@/utils/profileEditWarnings'
 
 import Button from '@/components/Button/index.vue'
 
@@ -18,7 +20,14 @@ const loading = ref(false)
 const profileText = ref('')
 const ready = ref(false)
 const loadError = ref('')
+const opened = deepClone(props.profile)
 let baseline: Recordable | undefined
+const generationOptions = {
+  enableStableConfigCompat: false,
+  enablePluginProcessing: false,
+  enableMixinProcessing: false,
+  enableScriptProcessing: false,
+}
 
 const { t } = useI18n()
 const profilesStore = useProfilesStore()
@@ -32,7 +41,12 @@ const handleSave = async () => {
   if (!ready.value || loading.value) return
   loading.value = true
   try {
-    const subscriptions = props.profile.outbounds.reduce((p, c) => {
+    const input = JSON.parse(profileText.value)
+    if (equal(input, baseline)) {
+      await handleSubmit()
+      return
+    }
+    const subscriptions = opened.outbounds.reduce((p, c) => {
       c.outbounds.forEach((outbound) => {
         if (outbound.type === 'NodeGroup') {
           nodeGroupsStore
@@ -45,18 +59,27 @@ const handleSave = async () => {
       })
       return p
     }, new Set<string>())
-    const newProfile = restoreProfile(JSON.parse(profileText.value), props.profile.name, {
-      profile: props.profile,
+    const newProfile = restoreProfile(input, opened.name, {
+      profile: opened,
       baseline,
       subscriptionIds: [...subscriptions],
     })
-    newProfile.id = props.profile.id
-    newProfile.mixin = props.profile.mixin
-    newProfile.script = props.profile.script
-    await profilesStore.editProfile(props.profile.id, newProfile)
+    const regenerated = await generateConfig(newProfile, generationOptions)
+    const detached = detachedMembers(opened, newProfile)
+    const changed = lostConfigPaths(input, regenerated)
+    const warnings: string[] = []
+    if (detached.length) warnings.push(t('profileSimple.detachSources', [detached.join('\n')]))
+    if (changed.length) warnings.push(t('profileSimple.lostFields', [changed.join('\n')]))
+    if (warnings.length) {
+      try {
+        await confirm(t('common.save'), warnings.join('\n\n'), { type: 'text', danger: true })
+      } catch {
+        return
+      }
+    }
+    await profilesStore.editProfile(opened.id, newProfile, opened)
     await handleSubmit()
   } catch (error: any) {
-    console.log(error)
     message.error(error.message || error)
   } finally {
     loading.value = false
@@ -67,12 +90,7 @@ const loadConfig = async () => {
   loadError.value = ''
   ready.value = false
   try {
-    const text = await generateConfig(props.profile, {
-      enableStableConfigCompat: false,
-      enablePluginProcessing: false,
-      enableMixinProcessing: false,
-      enableScriptProcessing: false,
-    })
+    const text = await generateConfig(opened, generationOptions)
     baseline = JSON.parse(JSON.stringify(text))
     profileText.value = JSON.stringify(text, null, 2)
     ready.value = true

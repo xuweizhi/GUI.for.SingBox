@@ -54,8 +54,13 @@ export const isValidPaylodYAML = (str: string) => {
 
 export const isValidRulesJson = (str: string) => {
   try {
-    const { rules } = JSON.parse(str)
-    return !!rules
+    const { version, rules } = JSON.parse(str)
+    return (
+      Number.isInteger(version) &&
+      version > 0 &&
+      Array.isArray(rules) &&
+      rules.every((item: unknown) => !!item && typeof item === 'object' && !Array.isArray(item))
+    )
   } catch {
     return false
   }

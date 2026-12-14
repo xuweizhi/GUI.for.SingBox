@@ -1,7 +1,6 @@
 import sha256 from 'crypto-js/sha256'
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { parse } from 'yaml'
 
 import { FileExists, ReadFile, WriteFile } from '@/bridge'
 import { ProfilesFilePath } from '@/constant/app'
@@ -21,46 +20,12 @@ import {
   type NodeGroupOutletBehavior,
 } from '@/utils'
 import { withConfigMutation, parseResourceList } from '@/utils/configPersistence'
+import { EditConflict, equal, mergeEdits } from '@/utils/mergeEdits'
+import { profileChange } from '@/utils/nodePreferences'
+import { profileIssues } from '@/utils/profileReferences'
 
 import { useAppSettingsStore } from './appSettings'
 import { useResourceVersions } from './resourceVersions'
-
-// Editors and YAML round trips can reorder object keys. Preserve the order
-// of arrays such as rules and outbounds.
-const stableJSON = (input: unknown) =>
-  JSON.stringify(input, (_, value) =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(
-          Object.keys(value)
-            .sort()
-            .map((key) => [key, value[key]]),
-        )
-      : value,
-  )
-
-const profileChange = (previous?: App.Profile, next?: App.Profile) => {
-  if (!previous || !next) return 'content'
-  const before = stableJSON(previous)
-  if (before === stableJSON(next)) return 'none'
-
-  // The editor can convert a mixin between YAML and JSON. Ignore the format
-  // only if the parsed values agree. Persist the user's chosen format.
-  const candidate = { ...next, name: previous.name, preset: previous.preset }
-  if (previous.mixin && next.mixin && previous.mixin.format !== next.mixin.format) {
-    const { format, config } = previous.mixin
-    try {
-      if (
-        config !== next.mixin.config &&
-        stableJSON(parse(config)) !== stableJSON(parse(next.mixin.config))
-      )
-        return 'content'
-    } catch {
-      return 'content'
-    }
-    candidate.mixin = { ...next.mixin, format, config }
-  }
-  return before === stableJSON(candidate) ? 'metadata' : 'content'
-}
 
 export const useProfilesStore = defineStore('profiles', () => {
   const appSettingsStore = useAppSettingsStore()
@@ -130,16 +95,26 @@ export const useProfilesStore = defineStore('profiles', () => {
       eventBus.emit('profileChange', { id })
     })
 
-  const editProfile = (id: string, p: App.Profile) =>
+  const editProfile = (
+    id: string,
+    draft: App.Profile,
+    opened?: App.Profile,
+    options: { deferApply?: boolean } = {},
+  ) =>
     withConfigMutation(async () => {
       const idx = profiles.value.findIndex((v) => v.id === id)
-      if (idx === -1) return
-      const change = profileChange(profiles.value[idx], p)
+      if (idx === -1 || draft.id !== id) throw new EditConflict()
+      const current = profiles.value[idx]!
+      const p = opened ? mergeEdits(opened, deepClone(draft), current) : deepClone(draft)
+      // Disjoint edits can still conflict semantically, for example when a
+      // newly added rule uses the outlet another page has just removed.
+      if (opened && !equal(opened, current) && profileIssues(p).length) throw new EditConflict()
+      const change = profileChange(current, p)
       if (change === 'none') return
       const next = profiles.value.map((profile, index) => (index === idx ? p : profile))
       await writeProfiles(next)
       profiles.value.splice(idx, 1, p)
-      eventBus.emit('profileChange', { id, metadataOnly: change === 'metadata' })
+      eventBus.emit('profileChange', { id, metadataOnly: change === 'metadata', ...options })
     })
 
   const getProfileById = (id: string) => profiles.value.find((v) => v.id === id)
@@ -270,6 +245,7 @@ export const useProfilesStore = defineStore('profiles', () => {
     reloadFromDisk,
     saveProfiles,
     writeProfiles,
+    getRevision: () => revision,
     addProfile,
     editProfile,
     deleteProfile,

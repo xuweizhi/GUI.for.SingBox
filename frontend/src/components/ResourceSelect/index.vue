@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, ref, nextTick, onMounted, type SetupContext, type Slot } from 'vue'
+import { computed, ref, nextTick, onMounted, onUnmounted, type SetupContext, type Slot } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import {
@@ -178,9 +178,15 @@ const handleSelect = (item: ResourceItem) => {
   draft.value = nextValue
 }
 
+let mounted = true
+onUnmounted(() => {
+  mounted = false
+})
 onMounted(() => {
   if (props.openImmediate) {
-    nextTick(open)
+    nextTick(() => {
+      if (mounted) open()
+    })
   }
 })
 </script>

@@ -91,12 +91,15 @@ const initProxiesText = async () => {
     const { outbounds: proxies, importedDns } = extractSubscriptionConfig(JSON.parse(content))
     previousEntries.value = proxies
     if (importedDns) sub.value.importedDns = importedDns
-    const proxiesWithId = proxies.map((proxy) => {
-      return {
-        __id_in_gui: sub.value.proxies.find((v) => v.tag === proxy.tag)?.id || sampleID(),
-        ...proxy,
-      }
-    })
+    const ids = new Map<string, string[]>()
+    for (const proxy of sub.value.proxies) {
+      if (!ids.has(proxy.tag)) ids.set(proxy.tag, [])
+      ids.get(proxy.tag)!.push(proxy.id)
+    }
+    const proxiesWithId = proxies.map((proxy) => ({
+      ...proxy,
+      __id_in_gui: ids.get(proxy.tag)?.shift() || sampleID(),
+    }))
     proxiesText.value = JSON.stringify(
       subscriptionConfigForEditing(proxiesWithId, sub.value.importedDns),
       null,

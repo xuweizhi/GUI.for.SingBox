@@ -1,5 +1,3 @@
-import proxyUtilsSource from '../vendor/proxy-utils.esm.mjs?raw'
-
 type ProxyUtilsModule = {
   parse: (content: string) => Recordable[]
   produce: (proxies: Recordable[], target: string, mode: string) => unknown
@@ -16,10 +14,6 @@ type RuntimeWithSubStore = typeof globalThis & {
 
 let proxyUtilsModulePromise: Promise<ProxyUtilsModule> | undefined
 let importAttempt = 0
-const browserProxyUtilsSource = proxyUtilsSource.replace(
-  /eval\('typeof process !== "undefined"'\)/g,
-  'false',
-)
 
 const withMutedConsole = <T>(fn: () => T) => {
   const methods = ['log', 'info', 'warn', 'error', 'debug'] as const
@@ -75,10 +69,14 @@ const withSubStoreGlobals = async <T>(fn: () => Promise<T>) => {
 
 const loadProxyUtilsModule = () => {
   if (!proxyUtilsModulePromise) {
-    proxyUtilsModulePromise = withSubStoreGlobals(async () => {
-      const url = toDataURL(browserProxyUtilsSource)
-      return (await import(/* @vite-ignore */ `${url}#${importAttempt}`)) as ProxyUtilsModule
-    }).catch((error) => {
+    const load = async () => {
+      const { default: source } = await import('../vendor/proxy-utils.esm.mjs?raw')
+      const url = toDataURL(source.replace(/eval\('typeof process !== "undefined"'\)/g, 'false'))
+      return withSubStoreGlobals(async () => {
+        return (await import(/* @vite-ignore */ `${url}#${importAttempt}`)) as ProxyUtilsModule
+      })
+    }
+    proxyUtilsModulePromise = load().catch((error) => {
       // Browsers also cache failed module evaluations by URL.
       importAttempt++
       proxyUtilsModulePromise = undefined

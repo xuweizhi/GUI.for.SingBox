@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { Cron } from 'croner'
 import { computed, ref } from 'vue'
 import { VueDraggable } from 'vue-draggable-plus'
 import { useI18n, I18nT } from 'vue-i18n'
@@ -22,6 +21,7 @@ import ResourcePageShell from '@/components/_common/ResourcePageShell.vue'
 
 import ScheduledTaskForm from './components/ScheduledTaskForm.vue'
 import ScheduledTasksLogs from './components/ScheduledTasksLogs.vue'
+import { displayZone, readSchedule, scheduleText } from './schedule'
 
 const runningTasks = ref(new Set<string>())
 const handleRunTaskNow = async (id: string) => {
@@ -43,15 +43,16 @@ const handleRunTaskNow = async (id: string) => {
   }
 }
 
-const handleShowNextRuns = (id: string) => {
+const handleShowNextRuns = async (id: string) => {
   const task = scheduledTasksStore.getScheduledTaskById(id)
   if (!task) return
   try {
-    const list = new Cron(task.cron).nextRuns(20).map((v, i) => {
-      const index = (i + 1).toString().padStart(2, '0')
-      return `${index}.  ${formatDate(v.getTime(), 'YYYY-MM-DD HH:mm:ss')}`
-    })
-    previewCode(t('scheduledtasks.next'), list.join('\n'), 'text')
+    const schedule = await readSchedule(task, true)
+    const label = t(schedule.backend ? 'scheduledtasks.serverZone' : 'scheduledtasks.browserZone', [
+      schedule.zone,
+      displayZone(),
+    ])
+    previewCode(t('scheduledtasks.next'), scheduleText(schedule, label), 'text')
   } catch (error: any) {
     message.error(error?.message || error)
   }
@@ -227,6 +228,15 @@ const onSortUpdate = debounce(
       <div class="resource-meta-list">
         <div class="mb-4">
           <Tag size="small" color="blue">{{ t('scheduledtask.' + s.type) }}</Tag>
+          <span v-if="!s.disabled" class="ml-4 text-12">
+            {{
+              t(
+                scheduledTasksStore.isHandledByWorker(s)
+                  ? 'scheduledtasks.backend'
+                  : 'scheduledtasks.browser',
+              )
+            }}
+          </span>
         </div>
         <div class="resource-meta-row">
           <span>{{ t('scheduledtask.cron') }}</span>

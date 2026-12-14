@@ -130,7 +130,7 @@ describe('related configuration file writes', () => {
         ],
         {
           exists: async () => true,
-          read: async (path) => `old ${path}`,
+          read: async (path) => (writes.mock.calls.length ? `new ${path}` : `old ${path}`),
           write: writes,
           remove: vi.fn(),
         },
@@ -166,7 +166,7 @@ describe('related configuration file writes', () => {
 
 it('removes only the unreferenced cache and preserves local source files', async () => {
   const absolute = vi.spyOn(bridge, 'AbsolutePath').mockImplementation(async (path) => resolve('/app', path))
-  const remove = vi.spyOn(bridge, 'RemoveFile').mockResolvedValue('')
+  const remove = vi.spyOn(bridge, 'ReleaseResourceCache').mockResolvedValue(undefined)
   const local = { type: 'File' as const, url: '/app/source.json', path: './source.json' }
   try {
     await removeUnusedResourceCache(local, [])
@@ -175,7 +175,7 @@ it('removes only the unreferenced cache and preserves local source files', async
     await removeUnusedResourceCache(cached, [{ ...local, url: '/app/cache.json' }])
     expect(remove).not.toHaveBeenCalled()
     await removeUnusedResourceCache(cached, [])
-    expect(remove).toHaveBeenCalledExactlyOnceWith('cache.json')
+    expect(remove).toHaveBeenCalledExactlyOnceWith('cache.json', '', '/app/source.json')
   } finally {
     absolute.mockRestore()
     remove.mockRestore()

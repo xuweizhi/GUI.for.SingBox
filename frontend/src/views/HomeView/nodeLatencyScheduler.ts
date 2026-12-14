@@ -44,6 +44,7 @@ export interface SubmitLatencyTaskOptions {
   url: string
   timeout: number
   concurrency: number
+  probeContext?: (name: string) => string
   onState?: (name: string, phase: LatencyNodePhase) => void
   onResult?: (result: LatencyResult) => void
 }
@@ -65,6 +66,7 @@ export interface NodeLatencyScheduler {
 
 interface Task {
   options: SubmitLatencyTaskOptions
+  keys: Map<string, string>
   queue: string[]
   retryQueue: string[]
   running: Set<string>
@@ -86,7 +88,6 @@ interface ActiveProbe {
 export const createNodeLatencyScheduler = (probe: LatencyProbe): NodeLatencyScheduler => {
   const tasks = new Set<Task>()
   const activeProbes = new Map<string, Map<string, Map<number, ActiveProbe>>>()
-  const activeProbeSet = new Set<ActiveProbe>()
   let running = 0
   let currentLimit = 1
   let pumping = false
@@ -161,26 +162,26 @@ export const createNodeLatencyScheduler = (probe: LatencyProbe): NodeLatencySche
   }
 
   const findActiveProbe = (task: Task, name: string) =>
-    activeProbes.get(name)?.get(task.options.url)?.get(task.options.timeout)
+    activeProbes.get(task.keys.get(name)!)?.get(task.options.url)?.get(task.options.timeout)
 
   const addActiveProbe = (task: Task, name: string, active: ActiveProbe) => {
-    let urls = activeProbes.get(name)
-    if (!urls) activeProbes.set(name, (urls = new Map()))
+    const key = task.keys.get(name)!
+    let urls = activeProbes.get(key)
+    if (!urls) activeProbes.set(key, (urls = new Map()))
     let timeouts = urls.get(task.options.url)
     if (!timeouts) urls.set(task.options.url, (timeouts = new Map()))
     timeouts.set(task.options.timeout, active)
-    activeProbeSet.add(active)
   }
 
-  const deleteActiveProbe = (task: Task, name: string) => {
-    const urls = activeProbes.get(name)
+  const deleteActiveProbe = (task: Task, name: string, probe: ActiveProbe) => {
+    const key = task.keys.get(name)!
+    const urls = activeProbes.get(key)
     const timeouts = urls?.get(task.options.url)
-    const active = timeouts?.get(task.options.timeout)
-    if (!active) return
-    timeouts!.delete(task.options.timeout)
-    if (!timeouts!.size) urls!.delete(task.options.url)
-    if (!urls!.size) activeProbes.delete(name)
-    activeProbeSet.delete(active)
+    // A cancelled request may finish after a new one has taken its place.
+    if (!urls || !timeouts || timeouts.get(task.options.timeout) !== probe) return
+    timeouts.delete(task.options.timeout)
+    if (!timeouts.size) urls.delete(task.options.url)
+    if (!urls.size) activeProbes.delete(key)
   }
 
   const start = (task: Task, name: string, attempts: number) => {
@@ -198,7 +199,7 @@ export const createNodeLatencyScheduler = (probe: LatencyProbe): NodeLatencySche
     addActiveProbe(task, name, created)
     notify(() => task.options.onState?.(name, 'testing'))
     if (!created.subscribers.size) {
-      deleteActiveProbe(task, name)
+      deleteActiveProbe(task, name, created)
       return
     }
 
@@ -207,7 +208,7 @@ export const createNodeLatencyScheduler = (probe: LatencyProbe): NodeLatencySche
       .then(() => probe(name, task.options.url, task.options.timeout))
       .then(
         (result) => {
-          deleteActiveProbe(task, name)
+          deleteActiveProbe(task, name, created)
           running--
           for (const item of created.subscribers) {
             completeProbe(item.task, item.name, item.attempts, result)
@@ -215,7 +216,7 @@ export const createNodeLatencyScheduler = (probe: LatencyProbe): NodeLatencySche
           pump()
         },
         (error) => {
-          deleteActiveProbe(task, name)
+          deleteActiveProbe(task, name, created)
           running--
           for (const item of created.subscribers) {
             completeProbe(item.task, item.name, item.attempts, undefined, error)
@@ -275,6 +276,9 @@ export const createNodeLatencyScheduler = (probe: LatencyProbe): NodeLatencySche
     })
     const task: Task = {
       options: { ...options, concurrency },
+      keys: new Map(
+        queue.map((name) => [name, JSON.stringify([name, options.probeContext?.(name)])]),
+      ),
       queue,
       retryQueue: [],
       running: new Set(),
@@ -312,12 +316,13 @@ export const createNodeLatencyScheduler = (probe: LatencyProbe): NodeLatencySche
         }
         for (const name of task.running) {
           notify(() => task.options.onState?.(name, 'cancelled'))
-          for (const active of activeProbeSet) {
+          const active = findActiveProbe(task, name)
+          if (active) {
             for (const subscriber of active.subscribers) {
-              if (subscriber.task === task && subscriber.name === name) {
-                active.subscribers.delete(subscriber)
-              }
+              if (subscriber.task === task) active.subscribers.delete(subscriber)
             }
+            // Keep the actual request in the concurrency count until it settles.
+            if (!active.subscribers.size) deleteActiveProbe(task, name, active)
           }
           task.running.delete(name)
           task.summary.completed++

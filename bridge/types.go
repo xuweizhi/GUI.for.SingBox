@@ -43,18 +43,21 @@ type EnvResult struct {
 }
 
 type RequestOptions struct {
-	FreshConnection bool
-	Proxy           string
-	Insecure        bool
-	Redirect        bool
-	Timeout         int
-	CancelId        string
-	FileField       string
-	Sha256          string
-	Stream          string
+	MaxResponseBytes int64
+	FreshConnection  bool
+	Proxy            string
+	Insecure         bool
+	Redirect         bool
+	Timeout          int
+	CancelId         string
+	FileField        string
+	Sha256           string
+	Stream           string
 }
 
 type ExecOptions struct {
+	Candidate         *coreStartCandidate
+	requireNew        bool
 	PidFile           string
 	LogFile           string
 	StopOutputKeyword string
@@ -76,6 +79,8 @@ type RelatedConfigFile struct {
 
 type IOOptions struct {
 	Related           []RelatedConfigFile
+	SourceStage       string // Opaque suffix for staged binary rule-sets.
+	SourceDigest      string
 	ExpectedRevisions map[string]string
 	ExpectedSHA256    string // Empty disables the check; "missing" requires an absent file.
 	Mode              string // Binary / Text

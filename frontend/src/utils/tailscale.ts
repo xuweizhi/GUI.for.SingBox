@@ -1,5 +1,9 @@
 import { isValidIPv4, isValidIPv6 } from './is'
-import { extractSubscriptionConfig, subscriptionConfigForEditing } from './subscriptionConfig'
+import {
+  extractSubscriptionConfig,
+  renameSubscriptionReferences,
+  subscriptionConfigForEditing,
+} from './subscriptionConfig'
 
 export function parseTailscaleDocument(text: string) {
   const data = JSON.parse(text)
@@ -229,12 +233,11 @@ export function writeTailscaleDraft(doc: Recordable, index: number, entry: Recor
   if (index === -1) result.endpoints.push(entry)
   else result.endpoints[index] = entry
   if (old && entry.tag !== old) {
-    for (const node of [...result.outbounds, ...result.endpoints, ...(result.dns?.servers ?? [])]) {
-      for (const key of ['detour', 'default', 'endpoint'])
-        if (node[key] === old) node[key] = entry.tag
-      if (Array.isArray(node.outbounds))
-        node.outbounds = node.outbounds.map((s: string) => (s === old ? entry.tag : s))
-    }
+    renameSubscriptionReferences(
+      [...result.outbounds, ...result.endpoints],
+      result.dns?.servers,
+      new Map([[old, entry.tag]]),
+    )
   }
   return JSON.stringify(result, null, 2)
 }

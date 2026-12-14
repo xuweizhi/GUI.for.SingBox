@@ -672,7 +672,7 @@ const clearFilters = () => {
       <Card
         v-for="record in compactConnections"
         :key="record.id"
-        :title="record.metadata.host || record.metadata.destinationIP"
+        :title="record.metadata.host || record.metadata.destinationIP || record.id"
         class="mb-6"
       >
         <div class="break-all text-12">
@@ -686,7 +686,7 @@ const clearFilters = () => {
         <div class="flex gap-4 mt-6">
           <Button size="small" @click="openDetails(record)">{{ t('common.details') }}</Button>
           <ResourceActions
-            :name="record.metadata.host || record.metadata.destinationIP"
+            :name="record.metadata.host || record.metadata.destinationIP || record.id"
             :items="
               bindMenuRecord(
                 menu.filter((m) => m.label !== 'common.details'),
@@ -734,7 +734,7 @@ const clearFilters = () => {
             @click.stop="closeSingleConnection(record)"
           />
           <ResourceActions
-            :name="record.metadata.host || record.metadata.destinationIP"
+            :name="record.metadata.host || record.metadata.destinationIP || record.id"
             :items="rulesetActions(record)"
           />
         </div>

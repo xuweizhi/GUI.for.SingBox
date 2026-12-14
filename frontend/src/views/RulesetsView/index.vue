@@ -6,7 +6,7 @@ import { useI18n, I18nT } from 'vue-i18n'
 import { DraggableOptions } from '@/constant/app'
 import { EmptyRuleSet } from '@/constant/kernel'
 import { View } from '@/enums/app'
-import { RulesetFormat, RulesetType, RuleType } from '@/enums/kernel'
+import { RulesetFormat, RulesetType } from '@/enums/kernel'
 import { useRulesetsStore, useAppSettingsStore, useProfilesStore } from '@/stores'
 import {
   confirm,
@@ -15,9 +15,9 @@ import {
   ignoredError,
   formatDate,
   message,
-  deepClone,
   modal,
 } from '@/utils'
+import { reportUpdates } from '@/utils/batchFeedback'
 import { removeUnusedResourceCache } from '@/utils/configPersistence'
 import { addRulesetToProfile } from '@/utils/profileRuleset'
 
@@ -96,10 +96,7 @@ const handleUpdateRulesets = async () => {
   if (updatingAll.value || rulesetsStore.rulesets.some((item) => item.updating)) return
   updatingAll.value = true
   try {
-    const results = await rulesetsStore.updateRulesets()
-    const failures = results.filter((item) => !item.ok)
-    if (failures.length) throw new Error(failures.map((item) => item.result).join('\n'))
-    message.success('common.success')
+    reportUpdates(await rulesetsStore.updateRulesets())
   } catch (error: any) {
     console.error('updateRulesets: ', error)
     message.error(error)
@@ -146,37 +143,7 @@ const handleDeleteRuleset = async (r: App.RuleSet) => {
   }
 
   try {
-    const affectedProfiles = usedBy(r.id)
     await rulesetsStore.deleteRuleset(r.id)
-    for (const profile of affectedProfiles) {
-      const nextProfile = deepClone(profile)
-      const removedIds = new Set(
-        nextProfile.route.rule_set
-          .filter((item) => item.type === RulesetType.Local && item.path === r.id)
-          .map((item) => item.id),
-      )
-      if (!removedIds.size) continue
-      nextProfile.route.rule_set = nextProfile.route.rule_set.filter(
-        (item) => !removedIds.has(item.id),
-      )
-      const stripRulesetRefs = <T extends { type: string; payload: string; enable: boolean }>(
-        rules: T[],
-      ) => {
-        for (const rule of rules) {
-          if (rule.type !== RuleType.RuleSet) continue
-          const remaining = rule.payload
-            .split(',')
-            .filter((entry) => entry && !removedIds.has(entry))
-          if (remaining.join(',') !== rule.payload) {
-            rule.payload = remaining.join(',')
-            if (!rule.payload) rule.enable = false
-          }
-        }
-      }
-      stripRulesetRefs(nextProfile.route.rules)
-      stripRulesetRefs(nextProfile.dns.rules)
-      await profilesStore.editProfile(nextProfile.id, nextProfile)
-    }
     await ignoredError(removeUnusedResourceCache, r, rulesetsStore.rulesets)
     message.success('common.success')
   } catch (error: any) {

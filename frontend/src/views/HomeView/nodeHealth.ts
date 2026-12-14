@@ -85,6 +85,11 @@ function upstreamPaths(runtime: Runtime) {
   return paths
 }
 
+export function latencyContext(runtime: Runtime, paths = upstreamPaths(runtime)) {
+  const { pid, running } = runtime
+  return (name: string) => JSON.stringify([pid, running, paths.get(name)])
+}
+
 function changedPaths(before: Map<string, string>, after: Map<string, string>) {
   const changed = new Set<string>()
   for (const [name, path] of before) if (after.get(name) !== path) changed.add(name)
@@ -148,6 +153,7 @@ export function useNodeHealth(
     )
   return {
     context,
+    probeContext: (name: string) => latencyContext(runtime, paths.value)(name),
     record(result: LatencyResult) {
       now.value = Date.now()
       state.samples.set(result.name, { delay: result.ok ? result.delay : 0, at: now.value })

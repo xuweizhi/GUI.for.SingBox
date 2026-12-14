@@ -1,3 +1,5 @@
+import { outboundReferences } from './profileReferences'
+
 export interface ResolvedNodeGroupNode {
   subscription: App.Subscription
   proxy: App.Subscription['proxies'][number]
@@ -196,28 +198,53 @@ export const getNodeGroupRuntimeNames = (
   const names = new Set<string>()
   const escapePattern = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const isChainSuffix = (suffix: string) => /^ \[via [\s\S]+\](?: [1-9]\d*)?$/.test(suffix)
-  const knownTags = new Set([
-    ...subscriptions.flatMap((subscription) => subscription.proxies.map((proxy) => proxy.tag)),
-    ...resolution.nodes.flatMap(({ subscription, proxy }) => [
-      proxy.tag,
-      ...(subscription.proxies || []).map((candidate) => candidate.tag),
-    ]),
-  ])
-  const literalBases = new Map<string, string | undefined>(
-    runtimeNames.map((name) => {
-      if (knownTags.has(name)) return [name, name]
-      // Search suffix boundaries from right to left so a longer literal tag wins
-      // over a shorter node whose generated name happens to share its prefix.
-      let boundary = name.lastIndexOf(' [via ')
-      while (boundary >= 0) {
-        const base = name.slice(0, boundary)
-        if (knownTags.has(base) && isChainSuffix(name.slice(boundary))) return [name, base]
-        boundary = boundary > 0 ? name.lastIndexOf(' [via ', boundary - 1) : -1
+  const sources = new Set(subscriptions)
+  const knownTags = new Set<string>()
+  for (const { subscription, proxy } of resolution.nodes) {
+    sources.add(subscription)
+    knownTags.add(proxy.tag)
+  }
+  for (const source of sources) {
+    for (const proxy of source.proxies || []) knownTags.add(proxy.tag)
+  }
+
+  // Index candidates once. Literal tags always take precedence over generated suffixes.
+  const candidates = new Map<string, string[]>()
+  const add = (tag: string, name: string) => {
+    const list = candidates.get(tag)
+    if (list) list.push(name)
+    else candidates.set(tag, [name])
+  }
+  for (const name of runtimeNames) {
+    if (knownTags.has(name)) {
+      add(name, name)
+      continue
+    }
+    // The longest literal prefix followed by a complete chain suffix wins.
+    let boundary = name.lastIndexOf(' [via ')
+    while (boundary >= 0) {
+      const base = name.slice(0, boundary)
+      if (base && knownTags.has(base) && isChainSuffix(name.slice(boundary))) {
+        add(base, name)
+        break
       }
-      return [name, undefined]
-    }),
-  )
+      boundary = boundary > 0 ? name.lastIndexOf(' [via ', boundary - 1) : -1
+    }
+    if (boundary >= 0) continue
+    // A qualified name can contain brackets in the tag or subscription name.
+    // Leave the exact provider and numeric suffix checks to the matcher below.
+    for (let i = name.indexOf(' ['); i >= 0; i = name.indexOf(' [', i + 2)) {
+      const base = name.slice(0, i)
+      if (knownTags.has(base)) add(base, name)
+    }
+  }
   resolution.nodes.forEach(({ subscription, proxy }) => {
+    const possible = candidates.get(proxy.tag)
+    if (!possible) return
+    if (possible.length === 1 && possible[0] === proxy.tag) {
+      names.add(proxy.tag)
+      return
+    }
     // Recognize both legacy "[Provider 2]" and "[Provider] 2" aliases, without
     // conflating "Provider" with "Provider Extra". Match literal tags first:
     // a user may legitimately name a node "Node [via Office]".
@@ -226,9 +253,7 @@ export const getNodeGroupRuntimeNames = (
     )
     const qualifiedNames: string[] = []
     const unqualifiedNames: string[] = []
-    runtimeNames.forEach((name) => {
-      const literalBase = literalBases.get(name)
-      if (literalBase && literalBase !== proxy.tag) return
+    possible.forEach((name) => {
       if (name === proxy.tag) {
         unqualifiedNames.push(name)
         return
@@ -290,6 +315,26 @@ export const resolveNodeGroup = (
     subscriptions.map((subscription) => [subscription.id, subscription]),
   )
 
+  // Scan each source at most once per resolution. Index just the prefix needed
+  // for sparse selections and preserve the first occurrence of duplicate IDs.
+  type ProxyEntry = App.Subscription['proxies'][number]
+  const indexes = new Map<string, { next: number; nodes: Map<string, ProxyEntry> }>()
+  const findProxy = (subscription: App.Subscription, id: string) => {
+    let index = indexes.get(subscription.id)
+    if (!index) {
+      index = { next: 0, nodes: new Map() }
+      indexes.set(subscription.id, index)
+    }
+    const cached = index.nodes.get(id)
+    if (cached) return cached
+    const proxies = subscription.proxies
+    while (index.next < proxies.length) {
+      const node = proxies[index.next++]!
+      if (!index.nodes.has(node.id)) index.nodes.set(node.id, node)
+      if (node.id === id) return node
+    }
+  }
+
   const addNode = (
     subscription: App.Subscription,
     proxy: App.Subscription['proxies'][number],
@@ -313,7 +358,7 @@ export const resolveNodeGroup = (
         })
         return
       }
-      const proxy = subscription.proxies.find((candidate) => candidate.id === member.node_id)
+      const proxy = findProxy(subscription, member.node_id)
       if (!proxy) {
         issues.push({
           type: 'missing-node',
@@ -361,7 +406,7 @@ export const resolveNodeGroup = (
   const full = () => group.max_nodes > 0 && nodes.length >= group.max_nodes
   for (const [key, member] of new Map([...pinned, ...excluded])) {
     const subscription = subscriptionsById.get(member.subscription_id)
-    const proxy = subscription?.proxies.find((candidate) => candidate.id === member.node_id)
+    const proxy = subscription && findProxy(subscription, member.node_id)
     const label = proxy?.tag || member.last_known_tag || member.node_id
     let status: (typeof exceptions)[number]['status']
     if (excluded.has(key) && pinned.has(key)) status = 'conflict'
@@ -454,25 +499,12 @@ export const removeNodeGroupReferences = (groupId: string, profiles: App.Profile
       }
     })
     if (emptiedGeneratedIds.size) {
+      for (const ref of outboundReferences(profile)) {
+        if (emptiedGeneratedIds.has(ref.id)) ref.clear()
+      }
       profile.outbounds = profile.outbounds.filter(
         (outbound) => !emptiedGeneratedIds.has(outbound.id),
       )
-      profile.outbounds.forEach((outbound) => {
-        if (outbound.pre_proxy && emptiedGeneratedIds.has(outbound.pre_proxy)) {
-          outbound.pre_proxy = ''
-        }
-        outbound.outbounds = outbound.outbounds.filter(
-          (member) => !(member.type === 'Built-in' && emptiedGeneratedIds.has(member.id)),
-        )
-      })
-      if (profile.route?.rules) {
-        profile.route.rules = profile.route.rules.filter(
-          (rule) => !(rule.action === 'route' && emptiedGeneratedIds.has(rule.outbound)),
-        )
-      }
-      if (profile.route && emptiedGeneratedIds.has(profile.route.final)) {
-        profile.route.final = ''
-      }
     }
   })
   return removed

@@ -8,21 +8,20 @@ import {
   useProfilesStore,
   useSubscribesStore,
 } from '@/stores'
+import { deepClone, handleUseProxy, message } from '@/utils'
 import {
   applyHomePreProxyNode,
   applyHomePreProxyNodeGroup,
   clearHomePreProxy,
-  deepClone,
   findRestoredExitNodeTag,
   findRuntimeNodeTag,
-  getPrimaryProxyOutbound,
-  handleUseProxy,
-  message,
   stripViaSuffix,
-  type NodeGroupOutletBehavior,
-} from '@/utils'
+} from '@/utils/homePreProxy'
+import { subscriptionNodeKey } from '@/utils/nodePreferences'
+import { getPrimaryProxyOutbound } from '@/utils/outboundPolicy'
 import { delayColor } from '@/views/HomeView/nodeController'
 
+import type { NodeGroupOutletBehavior } from '@/utils/nodeGroupOutlet'
 import type { NodeController } from '@/views/HomeView/useNodeController'
 
 const props = defineProps<{ controller: NodeController }>()
@@ -109,12 +108,14 @@ const subscriptionNodes = computed(() => {
         continue
       }
       list.push({
-        key: `${sub.id}:${proxy.id || proxy.tag}`,
+        key: subscriptionNodeKey(sub.id, proxy.id || proxy.tag),
         tag: proxy.tag,
         type: proxy.type,
         subId: sub.id,
         subName: sub.name,
-        isCurrentExit: proxy.tag === currentExitBase.value,
+        isCurrentExit:
+          kernelApiStore.getNodePreferenceKey(currentExitBase.value) ===
+          subscriptionNodeKey(sub.id, proxy.id),
       })
     }
   }
@@ -170,6 +171,8 @@ const handleHotSwitch = async (targetName: string) => {
   busy.value = true
   try {
     await handleUseProxy(group, { name: targetName })
+    if (kernelApiStore.proxies[group.name]?.now !== targetName)
+      throw new Error('home.nodes.preProxyMismatch')
     await props.controller.refresh().catch(() => undefined)
     message.success(
       targetName === 'direct' ? 'home.nodes.preProxyCleared' : 'home.nodes.preProxyApplied',
@@ -189,7 +192,7 @@ const handleRemoveConfig = async () => {
   try {
     const cloned = deepClone(current)
     clearHomePreProxy(cloned)
-    await profilesStore.editProfile(cloned.id, cloned)
+    await profilesStore.editProfile(cloned.id, cloned, current, { deferApply: true })
     await kernelApiStore.restartCore()
     await kernelApiStore.refreshProviderProxies()
     await restoreExitSelection(prevExit, '')
@@ -213,14 +216,21 @@ const handleSelectDirect = async () => {
   await handleRemoveConfig()
 }
 
-const handlePickSubscriptionNode = async (node: {
-  tag: string
-  subId: string
-  subName: string
-}) => {
+type PreProxyNode = { key: string; tag: string; subId: string; subName: string }
+const locateRuntimeTarget = (all: string[] | undefined, node: PreProxyNode) =>
+  findRuntimeNodeTag(all, node.tag, node.subName, {
+    key: node.key,
+    resolve: kernelApiStore.getNodePreferenceKey,
+    allowNameFallback:
+      !kernelApiStore.hasNodeCatalog &&
+      enabledSubscriptions.value.filter((s) => s.proxies.some((item) => item.tag === node.tag))
+        .length === 1,
+  })
+
+const handlePickSubscriptionNode = async (node: PreProxyNode) => {
   if (busy.value) return
   if (preProxy.value.canHotSwitch && preProxy.value.isManagedHomePreProxy) {
-    const runtimeTag = findRuntimeNodeTag(preProxy.value.group?.all, node.tag, node.subName)
+    const runtimeTag = locateRuntimeTarget(preProxy.value.group?.all, node)
     if (runtimeTag) {
       await handleHotSwitch(runtimeTag)
       return
@@ -238,15 +248,23 @@ const handlePickSubscriptionNode = async (node: {
       targetSubscriptionId: node.subId,
       nodeGroups: nodeGroupsStore.nodeGroups,
     })
-    await profilesStore.editProfile(cloned.id, cloned)
+    await profilesStore.editProfile(cloned.id, cloned, current, { deferApply: true })
     await kernelApiStore.restartCore()
     await kernelApiStore.refreshProviderProxies()
     const preGroup = kernelApiStore.proxies[preProxyTag]
-    const runtimeTag = findRuntimeNodeTag(preGroup?.all, node.tag, node.subName)
-    if (preGroup && runtimeTag && preGroup.now !== runtimeTag) {
+    const runtimeTag = locateRuntimeTarget(preGroup?.all, node)
+    if (!preGroup || !runtimeTag) throw new Error('home.nodes.preProxyMismatch')
+    if (preGroup.now !== runtimeTag) {
       await handleUseProxy(preGroup, { name: runtimeTag }, { refresh: false })
     }
     await restoreExitSelection(prevExit, preProxyTag)
+    await kernelApiStore.refreshProviderProxies()
+    const selected = kernelApiStore.proxies[preProxyTag]?.now
+    if (
+      selected !== runtimeTag ||
+      (kernelApiStore.hasNodeCatalog && kernelApiStore.getNodePreferenceKey(selected) !== node.key)
+    )
+      throw new Error('home.nodes.preProxyMismatch')
     await props.controller.refresh().catch(() => undefined)
     showAllSubscriptionNodes.value = false
     message.success('home.nodes.preProxyApplied')
@@ -271,7 +289,7 @@ const handlePickNodeGroup = async (group: App.NodeGroup, behavior: NodeGroupOutl
       t(behavior === 'auto' ? 'nodeGroups.outletAuto' : 'nodeGroups.outletManual'),
       nodeGroupsStore.nodeGroups,
     )
-    await profilesStore.editProfile(cloned.id, cloned)
+    await profilesStore.editProfile(cloned.id, cloned, current, { deferApply: true })
     await kernelApiStore.restartCore()
     await kernelApiStore.refreshProviderProxies()
     await restoreExitSelection(prevExit, preProxyTag)

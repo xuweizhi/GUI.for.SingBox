@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -309,6 +310,31 @@ func handleFileUpload(w http.ResponseWriter, r *http.Request, uploadPath string,
 	}
 }
 
+func uploadError(w http.ResponseWriter, err error) {
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, "Error saving file: "+err.Error(), http.StatusInternalServerError)
+}
+
+// Commit each completed file separately. Never truncate the destination
+// while the request may still fail, including when MaxBytesReader rejects it.
+func saveUpload(directory, name string, src io.Reader) error {
+	path := filepath.Join(directory, filepath.Base(name))
+	mode := os.FileMode(0600)
+	if previous, err := os.Lstat(path); err == nil {
+		if !previous.Mode().IsRegular() {
+			return errors.New("upload destination is not a regular file")
+		}
+		mode = previous.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return atomicWriteFrom(path, src, mode)
+}
+
 func handleMultipartUpload(w http.ResponseWriter, r *http.Request, uploadPath string) {
 	reader, err := r.MultipartReader()
 	if err != nil {
@@ -322,7 +348,7 @@ func handleMultipartUpload(w http.ResponseWriter, r *http.Request, uploadPath st
 			break
 		}
 		if err != nil {
-			http.Error(w, "Error reading upload stream: "+err.Error(), http.StatusInternalServerError)
+			uploadError(w, err)
 			return
 		}
 		if part.FileName() == "" {
@@ -330,21 +356,12 @@ func handleMultipartUpload(w http.ResponseWriter, r *http.Request, uploadPath st
 			continue
 		}
 
-		dst, err := os.Create(filepath.Join(uploadPath, filepath.Base(part.FileName())))
-		if err != nil {
-			http.Error(w, "Error creating file: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		if _, err = io.Copy(dst, part); err != nil {
-			dst.Close()
-			part.Close()
-			http.Error(w, "Error saving file: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		dst.Close()
+		err = saveUpload(uploadPath, part.FileName(), part)
 		part.Close()
+		if err != nil {
+			uploadError(w, err)
+			return
+		}
 	}
 
 	if _, err := w.Write([]byte("File uploaded successfully")); err != nil {
@@ -359,15 +376,8 @@ func handleRawUpload(w http.ResponseWriter, r *http.Request, uploadPath string) 
 		return
 	}
 
-	dst, err := os.Create(filepath.Join(uploadPath, filepath.Base(name)))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	defer dst.Close()
-
-	if _, err := io.Copy(dst, r.Body); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if err := saveUpload(uploadPath, name, r.Body); err != nil {
+		uploadError(w, err)
 		return
 	}
 

@@ -1,10 +1,12 @@
 package bridge
 
 import (
+	"compress/gzip"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -72,5 +74,23 @@ func TestUploadReturnsRealStatusOnEarlyHTTPError(t *testing.T) {
 	})
 	if res.Flag || res.Status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 error result, got %+v", res)
+	}
+}
+
+func TestLimitDecodedTextResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		writer := gzip.NewWriter(w)
+		defer writer.Close()
+		_, _ = writer.Write([]byte(strings.Repeat("A", 4096)))
+	}))
+	defer server.Close()
+	res := (&App{}).Requests("GET", server.URL, nil, "", RequestOptions{MaxResponseBytes: 4095})
+	if res.Flag || res.Status != 413 || !strings.Contains(res.Body, "exceeds") {
+		t.Fatalf("overflow was accepted: %+v", res)
+	}
+	res = (&App{}).Requests("GET", server.URL, nil, "", RequestOptions{MaxResponseBytes: 4096})
+	if !res.Flag || len(res.Body) != 4096 {
+		t.Fatalf("exact limit rejected: %+v", res)
 	}
 }

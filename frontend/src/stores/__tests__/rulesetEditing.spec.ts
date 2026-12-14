@@ -16,13 +16,20 @@ vi.mock('@/bridge', () => ({
     if (!mocks.files.has(path)) throw new Error('missing')
     return mocks.files.get(path)!
   }),
-  WriteFile: vi.fn(async (path: string, content: string) => {
-    if (mocks.failPath === path) {
-      mocks.failPath = ''
-      throw new Error('disk full')
-    }
-    mocks.files.set(path, content)
-  }),
+  WriteFile: vi.fn(
+    async (
+      path: string,
+      content: string,
+      opts?: { Related?: { path: string; content: string }[] },
+    ) => {
+      if (mocks.failPath === path || opts?.Related?.some((file) => file.path === mocks.failPath)) {
+        mocks.failPath = ''
+        throw new Error('disk full')
+      }
+      mocks.files.set(path, content)
+      for (const file of opts?.Related ?? []) mocks.files.set(file.path, file.content)
+    },
+  ),
   RemoveFile: vi.fn(async (path: string) => mocks.files.delete(path)),
   CopyFile: vi.fn(),
   Download: vi.fn(),
@@ -49,6 +56,7 @@ vi.mock('@/utils', async () => ({
       Object.fromEntries(Object.entries(item).filter(([key]) => !keys.includes(key))),
     ),
 }))
+vi.mock('@/stores/profiles', () => ({ useProfilesStore: vi.fn() }))
 vi.mock('@/stores', async () => ({
   useRulesetsStore: (await import('@/stores/rulesets')).useRulesetsStore,
 }))

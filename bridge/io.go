@@ -20,15 +20,35 @@ const (
 	Text   = "Text"
 )
 
+func fileRevision(path string) (string, error) {
+	stat, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "missing", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !stat.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, file); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
 func checkFileRevision(path, expected string) error {
 	if expected == "" {
 		return nil
 	}
-	content, err := os.ReadFile(path)
-	actual := "missing"
-	if err == nil {
-		actual = fmt.Sprintf("%x", sha256.Sum256(content))
-	} else if !errors.Is(err, os.ErrNotExist) {
+	actual, err := fileRevision(path)
+	if err != nil {
 		return err
 	}
 	if actual != expected {
@@ -74,6 +94,16 @@ func (a *App) WriteFile(path string, content string, options IOOptions) (result 
 		return FlagResult{false, err.Error()}
 	}
 
+	if fullPath != resolvePath(profilesFilePath) && len(options.Related) == 1 &&
+		(options.Related[0].Path == rulesetsFilePath || options.Related[0].Path == pluginsFilePath) {
+		if err := commitResourceSource(fullPath, data, options); err != nil {
+			return FlagResult{false, err.Error()}
+		}
+		return FlagResult{true, "Success"}
+	}
+	if options.SourceStage != "" || options.SourceDigest != "" {
+		return FlagResult{false, "unexpected staged source"}
+	}
 	files, err := prepareRelatedUpdates(fullPath, data, options)
 	if err != nil {
 		return FlagResult{false, err.Error()}
@@ -208,7 +238,7 @@ func safeRemovalPath(path string) (string, error) {
 
 	fullPath := resolvePath(path)
 	basePath := resolvePath("")
-	if fullPath == basePath {
+	if rel, err := filepath.Rel(fullPath, basePath); err == nil && filepath.IsLocal(rel) {
 		return "", errors.New("refusing to remove the application directory")
 	}
 	volume := filepath.VolumeName(fullPath)
@@ -285,6 +315,10 @@ func (a *App) MakeDir(path string) FlagResult {
 	return FlagResult{true, "Success"}
 }
 
+// Keep the existing wire format for ordinary names. Escape the delimiters
+// and percent itself so names containing literal escape sequences round-trip.
+var escapeEntryName = strings.NewReplacer("%", "%25", ",", "%2C", "|", "%7C")
+
 func (a *App) ReadDir(path string) FlagResult {
 	log.Printf("ReadDir: %s", path)
 
@@ -299,7 +333,7 @@ func (a *App) ReadDir(path string) FlagResult {
 
 	for _, file := range files {
 		if info, err := file.Info(); err == nil {
-			result = append(result, fmt.Sprintf("%v,%v,%v", info.Name(), info.Size(), info.IsDir()))
+			result = append(result, fmt.Sprintf("%s,%d,%t", escapeEntryName.Replace(info.Name()), info.Size(), info.IsDir()))
 		}
 	}
 

@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, toRaw } from 'vue'
 
 import type { CoreApiLogsData } from '@/types/kernel'
 
@@ -33,24 +33,30 @@ export const useLogsStore = defineStore('logs', () => {
   const processEntries = ref<CoreApiLogsData[]>([])
   const limit = 2000
   let skipHydration = false
-  const trimLogs = () => {
-    if (kernelLogs.value.length > limit) kernelLogs.value.length = limit
-    if (kernelApiLogs.value.length > limit) kernelApiLogs.value.length = limit
+  // Keep the newest-first API. Move array items outside the reactive proxy
+  // and publish a single bounded replacement for each collection.
+  const prepend = <T>(entries: T[], entry: T): T[] => {
+    const next = toRaw(entries).slice(0, limit - 1)
+    next.unshift(entry)
+    return next
   }
   const recordKernelLog = (msg: string) => {
-    processEntries.value.unshift({ ...parseKernelLogLine(msg), time: new Date().toISOString() })
-    if (processEntries.value.length > limit) processEntries.value.length = limit
-    kernelLogs.value.unshift(msg)
-    kernelApiLogs.value.unshift(parseKernelLogLine(msg))
-    trimLogs()
+    const line = parseKernelLogLine(msg)
+    processEntries.value = prepend(processEntries.value, {
+      ...line,
+      time: new Date().toISOString(),
+    })
+    kernelLogs.value = prepend(kernelLogs.value, msg)
+    kernelApiLogs.value = prepend(kernelApiLogs.value, line)
   }
 
   const recordKernelApiLog = (log: CoreApiLogsData) => {
-    apiEntries.value.unshift({ ...log, time: log.time || new Date().toISOString() })
-    if (apiEntries.value.length > limit) apiEntries.value.length = limit
-    kernelLogs.value.unshift(formatKernelApiLog(log))
-    kernelApiLogs.value.unshift(log)
-    trimLogs()
+    apiEntries.value = prepend(apiEntries.value, {
+      ...log,
+      time: log.time || new Date().toISOString(),
+    })
+    kernelLogs.value = prepend(kernelLogs.value, formatKernelApiLog(log))
+    kernelApiLogs.value = prepend(kernelApiLogs.value, log)
   }
 
   const hydrateKernelLogs = (content: string, reload = false) => {
@@ -68,10 +74,13 @@ export const useLogsStore = defineStore('logs', () => {
     processEntries.value = kernelApiLogs.value.slice()
   }
 
-  const recordScheduledTasksLog = (log: TaskLogRecord) => scheduledtasksLogs.value.unshift(log)
+  const taskLimit = 200
+  const recordScheduledTasksLog = (log: TaskLogRecord) => {
+    scheduledtasksLogs.value = [log, ...toRaw(scheduledtasksLogs.value).slice(0, taskLimit - 1)]
+  }
 
   const hydrateScheduledTasksLogs = (logs: TaskLogRecord[]) => {
-    scheduledtasksLogs.value = logs
+    scheduledtasksLogs.value = logs.slice(0, taskLimit)
   }
 
   const isTasksLogEmpty = computed(() => scheduledtasksLogs.value.length === 0)

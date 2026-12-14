@@ -65,7 +65,7 @@ func validBatchDestination(path string) bool {
 
 func applyBatchFields(item subscriptionBatchItem, raw map[string]any, nodes []map[string]any) (subscriptionConfig, bool) {
 	var next subscriptionConfig
-	if item.Fields["proxies"] == nil || item.Fields["updateTime"] == nil {
+	if !uniqueSubscriptionTags(nodes) || item.Fields["proxies"] == nil || item.Fields["updateTime"] == nil {
 		return next, false
 	}
 	for key, value := range item.Fields {
@@ -123,9 +123,9 @@ func commitSubscriptionBatch(req subscriptionBatchRequest) subscriptionBatchResu
 			return failure("invalid")
 		}
 		indexes[s.ID] = i
-		paths[resolvePath(s.Path)]++
+		paths[resourcePathKey(s.Path)]++
 		if s.Type == "File" {
-			paths[resolvePath(s.URL)]++
+			paths[resourcePathKey(s.URL)]++
 		}
 	}
 	var files []fileUpdate
@@ -161,11 +161,11 @@ func commitSubscriptionBatch(req subscriptionBatchRequest) subscriptionBatchResu
 			if sourceIsCache {
 				processed := processedSubscriptionPath(original.ID, original.URL)
 				dest = resolvePath(processed)
-				if paths[dest] != 0 {
+				if paths[resourcePathKey(dest)] != 0 {
 					return failure("shared")
 				}
 				records[i]["path"] = processed
-			} else if paths[dest] != 1 {
+			} else if paths[resourcePathKey(dest)] != 1 {
 				return failure("shared")
 			}
 			if !validBatchDestination(dest) {
@@ -177,7 +177,7 @@ func commitSubscriptionBatch(req subscriptionBatchRequest) subscriptionBatchResu
 			if json.Unmarshal([]byte(*item.Cache), &nodes) != nil {
 				return failure("invalid")
 			}
-			paths[dest]++
+			paths[resourcePathKey(dest)]++
 			files = append(files, fileUpdate{path: dest, content: []byte(*item.Cache)})
 		}
 		next, ok := applyBatchFields(item, records[i], nodes)
@@ -187,6 +187,13 @@ func commitSubscriptionBatch(req subscriptionBatchRequest) subscriptionBatchResu
 		diff := diffSubscription(original, cachedSubscriptionNodes(original.Path), next, nodes)
 		records[i]["lastDiff"] = diff
 		diffs[item.ID] = diff
+	}
+	targets := make([]string, 0, len(files))
+	for _, file := range files {
+		targets = append(targets, file.path)
+	}
+	if err := checkResourceTargets(subscribesFilePath, targets...); err != nil {
+		return failure("shared")
 	}
 	updated, err := yaml.Marshal(records)
 	if err != nil {

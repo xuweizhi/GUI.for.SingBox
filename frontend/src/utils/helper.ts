@@ -25,7 +25,7 @@ export const GetRequestProxy = async (mode?: App.RequestProxyMode, customProxy?:
 
   if (requestProxyMode === RequestProxyMode.Kernel) {
     const kernelProxy = useKernelApiStore().getProxyEndpoint()
-    if (!kernelProxy) return ''
+    if (!kernelProxy) throw new Error(i18n.global.t('netCheck.summary.proxyMissing'))
 
     const { schema, host, port, username, password } = kernelProxy
     const formattedHost = formatProxyHost(host)

@@ -179,12 +179,6 @@ const handleCleanupUnused = () => {
   if (total > 0) message.success(t('profileSimple.cleanupDone', [total]))
   else message.info(t('profileSimple.cleanupNone'))
 }
-
-const resetTarget = () => {
-  model.value.final = ''
-  finalNodeGroup.value = ''
-  finalPreProxyGroup.value = ''
-}
 </script>
 
 <template>
@@ -231,7 +225,6 @@ const resetTarget = () => {
               { label: 'kernel.route.rules.outbound', value: 'outbound' },
               { label: 'router.nodeGroups', value: 'group' },
             ]"
-            @change="resetTarget"
           />
           <Select
             v-if="targetType === 'outbound'"

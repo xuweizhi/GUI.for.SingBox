@@ -46,13 +46,6 @@ vi.mock('@/views/HomeView/nodeLatencyScheduler', () => ({
 vi.mock('@/bridge', () => ({}))
 vi.mock('@/utils/helper', () => ({ handleUseProxy: mocks.handleUseProxy }))
 vi.mock('@/stores', () => {
-  mocks.store ||= reactive({
-    running: true,
-    config: { mode: 'rule' },
-    proxies: {},
-    refreshProviderProxies: mocks.refresh,
-    getNodePreferenceKey: (name: string) => name,
-  })
   return {
     useKernelApiStore: () => mocks.store,
     useProfilesStore: () => ({
@@ -109,9 +102,14 @@ describe('useNodeController', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.resetAllMocks()
-    mocks.store.running = true
-    mocks.store.config.mode = 'rule'
-    mocks.store.proxies = proxies()
+    // Measurements are shared by store identity. Each test starts a new session.
+    mocks.store = reactive({
+      running: true,
+      config: { mode: 'rule' },
+      proxies: proxies(),
+      refreshProviderProxies: mocks.refresh,
+      getNodePreferenceKey: (name: string) => name,
+    })
     mocks.nodeGroups.splice(0)
     mocks.subscriptions.splice(0)
     mocks.refresh.mockResolvedValue(undefined)

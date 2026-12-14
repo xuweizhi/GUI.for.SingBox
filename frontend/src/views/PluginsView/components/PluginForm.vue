@@ -7,6 +7,7 @@ import { PluginsTriggerOptions, DraggableOptions } from '@/constant/app'
 import { PluginTrigger } from '@/enums/app'
 import { useBool } from '@/hooks'
 import { useFormDraft } from '@/hooks/useFormDraft'
+import { useKeyValidation } from '@/hooks/useKeyValidation'
 import { usePluginsStore } from '@/stores'
 import { deepClone, message, sampleID } from '@/utils'
 
@@ -78,11 +79,21 @@ const handleRestore = () => {
   }
 }
 
-const invalidConfiguration = computed(() =>
-  plugin.value.configuration.some((field) => !field.component || !field.key.trim()),
+const invalidConfiguration = computed(
+  () =>
+    plugin.value.configuration.some((field) => !field.component || !field.key.trim()) ||
+    new Set(plugin.value.configuration.map(({ key }) => key)).size !==
+      plugin.value.configuration.length,
 )
+const keyError = useKeyValidation()
 const handleSave = async () => {
   if (loading.value) return
+  const error = keyError()
+  if (error) {
+    showMore.value = true
+    message.error(t(error))
+    return
+  }
   errorField.value = ''
   if (!plugin.value.name.trim()) {
     return invalid('name')

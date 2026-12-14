@@ -26,12 +26,13 @@ const isIpLiteral = (host: string): boolean => {
 
 export const parseNetworkCheckTarget = (raw: string): ParsedNetworkCheckTarget => {
   const trimmed = raw.trim()
-  if (!trimmed) {
+  const explicitScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+  if (!trimmed || (explicitScheme && !/^https?:\/\//i.test(trimmed))) {
     throw new Error('netCheck.invalidTarget')
   }
 
   try {
-    const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+    const withScheme = explicitScheme ? trimmed : `https://${trimmed}`
     const url = new URL(withScheme)
     if (!url.hostname) {
       throw new Error('netCheck.invalidTarget')

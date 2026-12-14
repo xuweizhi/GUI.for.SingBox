@@ -78,7 +78,6 @@ export default defineConfig(() => {
               { name: 'codemirror', test: /node_modules\/@codemirror/ },
               { name: 'prettier', test: /node_modules\/prettier/ },
               { name: 'vendor', test: /node_modules/ },
-              { name: 'index' },
             ],
           },
         },

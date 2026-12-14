@@ -302,7 +302,10 @@ func TestDoUpdateRulesetCreatesMissingManualSourceFile(t *testing.T) {
 		Path:   "data/rulesets/manual.json",
 	}
 
-	if err := worker.doUpdateRuleset(ruleset); err != nil {
+	if err := saveRulesets([]rulesetConfig{*ruleset}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.updateRulesetByID(ruleset.ID); err != nil {
 		t.Fatalf("doUpdateRuleset: %v", err)
 	}
 
@@ -313,6 +316,11 @@ func TestDoUpdateRulesetCreatesMissingManualSourceFile(t *testing.T) {
 	if string(content) == "" {
 		t.Fatal("expected created ruleset file to contain JSON")
 	}
+	records, err := loadRulesets()
+	if err != nil || len(records) != 1 {
+		t.Fatalf("reload rulesets: %v %v", records, err)
+	}
+	ruleset = &records[0]
 	if ruleset.Count != 0 {
 		t.Fatalf("ruleset.Count = %d, want 0", ruleset.Count)
 	}
@@ -870,7 +878,10 @@ func TestDoUpdatePluginHTTPWritesPluginFile(t *testing.T) {
 		},
 	}
 
-	if err := worker.doUpdatePlugin(&plugins[0], &plugins, backendNetworkSettings{RequestProxyMode: "none"}); err != nil {
+	if err := savePlugins(plugins); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.updatePluginByID(plugins[0].ID); err != nil {
 		t.Fatalf("doUpdatePlugin: %v", err)
 	}
 
@@ -895,8 +906,11 @@ func TestRulesetTasksFollowRedirects(t *testing.T) {
 	}))
 	defer server.Close()
 	for _, format := range []string{"binary", "source"} {
-		rule := rulesetConfig{Type: "Http", Format: format, URL: server.URL + "/latest", Path: "data/" + format}
-		if err := NewApp().taskWorker().doUpdateRuleset(&rule); err != nil {
+		rule := rulesetConfig{ID: "demo", Type: "Http", Format: format, URL: server.URL + "/latest", Path: "data/" + format}
+		if err := saveRulesets([]rulesetConfig{rule}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewApp().taskWorker().updateRulesetByID(rule.ID); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(backendFixtureRead(t, rule.Path), "rules") {
@@ -1027,15 +1041,23 @@ func TestPluginUpgradeCommitsOnlyAfterRedirectedDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := NewApp().taskWorker()
-	if err := worker.doUpdatePlugin(&items[0], &items, backendNetworkSettings{RequestProxyMode: "none"}); err == nil {
+	if _, err := worker.updatePluginByID(installed.ID); err == nil {
 		t.Fatal("expected HTTP error")
+	}
+	items, err = loadPlugins()
+	if err != nil || len(items) != 1 {
+		t.Fatalf("reload plugins: %v %v", items, err)
 	}
 	if items[0].Version != "1.0" || backendFixtureRead(t, installed.Path) != "old" {
 		t.Fatal("failed upgrade changed installed plugin")
 	}
 	fail.Store(false)
-	if err := worker.doUpdatePlugin(&items[0], &items, backendNetworkSettings{RequestProxyMode: "none"}); err != nil {
+	if _, err := worker.updatePluginByID(installed.ID); err != nil {
 		t.Fatal(err)
+	}
+	items, err = loadPlugins()
+	if err != nil || len(items) != 1 {
+		t.Fatalf("reload plugins: %v %v", items, err)
 	}
 	if items[0].Path != installed.Path || items[0].Status != 2 || items[0].Version != "2.0" || backendFixtureRead(t, installed.Path) != "new" {
 		t.Fatal(items[0])

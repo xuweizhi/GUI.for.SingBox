@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { DraggableOptions } from '@/constant/app'
@@ -18,6 +18,17 @@ const model = defineModel<App.Profile['inbounds']>({ required: true })
 
 const { t } = useI18n()
 
+const duplicateTags = computed(() => {
+  const seen = new Set<string>()
+  const duplicate = new Set<string>()
+  for (const inbound of model.value) {
+    if (!inbound.enable) continue
+    if (seen.has(inbound.tag)) duplicate.add(inbound.tag)
+    seen.add(inbound.tag)
+  }
+  return duplicate
+})
+
 const expandedIds = ref(new Set<string>())
 const addInbound = (inbound: App.Profile['inbounds'][number]) => {
   model.value.unshift(inbound)
@@ -33,7 +44,7 @@ const inboundSummary = (inbound: App.Profile['inbounds'][number]) => {
     inbound.type !== Inbound.Tun
       ? [inbound.type, inbound[inbound.type]?.listen.listen_port]
       : ['tun', inbound.tun?.interface_name]
-  return [...parts.filter((part) => part !== undefined && part !== null && part !== '')].join(' · ')
+  return parts.filter((part) => part !== undefined && part !== null && part !== '').join(' · ')
 }
 const handleDelete = (index: number) => {
   model.value.splice(index, 1)
@@ -152,6 +163,13 @@ defineExpose({ handleAdd })
           <div class="form-item">
             {{ t('kernel.inbounds.tag') }}
             <Input v-model="inbound.tag" />
+            <span
+              v-if="inbound.enable && duplicateTags.has(inbound.tag)"
+              role="alert"
+              class="text-[var(--danger-color)]"
+            >
+              {{ t('common.duplicateKey') }}
+            </span>
           </div>
           <div v-if="inbound.type !== Inbound.Tun && inbound[inbound.type]">
             <div class="form-item">

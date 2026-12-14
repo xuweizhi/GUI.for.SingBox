@@ -129,3 +129,30 @@ func TestSubscriptionStageCleanup(t *testing.T) {
 		t.Fatal("removed unrelated file")
 	}
 }
+
+func TestDeletionChecksReadOnlyDependencies(t *testing.T) {
+	backendFixtureBase(t)
+	app := NewApp()
+	backendFixtureWrite(t, profilesFilePath, "another page added a reference")
+	for _, path := range []string{nodeGroupsMetadata, subscribesFilePath, rulesetsFilePath} {
+		t.Run(path, func(t *testing.T) {
+			const before = "- id: item\n"
+			backendFixtureWrite(t, path, before)
+			opts := IOOptions{Mode: Text, ExpectedSHA256: digestBytes([]byte(before)), ExpectedRevisions: map[string]string{profilesFilePath: "missing"}}
+			if res := app.WriteFile(path, "[]", opts); res.Flag || !strings.Contains(res.Data, "changed") {
+				t.Fatal("stale profile revision did not reject the deletion", res)
+			}
+			if got := backendFixtureRead(t, path); got != before {
+				t.Fatalf("stale deletion wrote %q", got)
+			}
+			revision := backendFixtureRead(t, profilesFilePath)
+			opts.ExpectedRevisions[profilesFilePath] = digestBytes([]byte(revision))
+			if res := app.WriteFile(path, "[]", opts); !res.Flag {
+				t.Fatal(res)
+			}
+			if got := backendFixtureRead(t, profilesFilePath); got != revision {
+				t.Fatal("read dependency was overwritten")
+			}
+		})
+	}
+}

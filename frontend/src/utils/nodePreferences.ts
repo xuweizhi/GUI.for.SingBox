@@ -1,4 +1,5 @@
 import { md5 } from 'js-md5'
+import { parse } from 'yaml'
 
 export const subscriptionNodeKey = (subscriptionId: string, nodeId: string) =>
   JSON.stringify(['subscription', subscriptionId, nodeId])
@@ -15,7 +16,50 @@ export const makeNodeCatalog = (
   profileId,
   nodes: Array.from(keys),
 })
-export type NodeCatalog = ReturnType<typeof makeNodeCatalog> & {subscriptionVersions?:Record<string,string>}
+export type NodeCatalog = ReturnType<typeof makeNodeCatalog> & {
+  subscriptionVersions?: Record<string, string>
+  profileDigest?: string
+  pending?: boolean
+}
+
+// Use the same comparison before saving and after reattaching. Maps are
+// unordered. Arrays such as rules and outbound members stay ordered.
+const stableJSON = (input: unknown) =>
+  JSON.stringify(input, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value,
+  )
+
+function profileContent(profile: App.Profile) {
+  const content = { ...profile, name: undefined, preset: undefined }
+  const { mixin } = profile
+  if (mixin) {
+    try {
+      // Generation reads both editor formats as YAML. A format switch alone
+      // must not turn a saved rename into pending work on the next page load.
+      return stableJSON({
+        ...content,
+        mixin: { ...mixin, format: undefined, config: parse(mixin.config) },
+      })
+    } catch {
+      // Keep malformed drafts distinct, even when no config can be generated.
+    }
+  }
+  return stableJSON(content)
+}
+
+export const profileFingerprint = (profile: App.Profile) => md5(profileContent(profile))
+
+export function profileChange(previous?: App.Profile, next?: App.Profile) {
+  if (!previous || !next) return 'content'
+  if (stableJSON(previous) === stableJSON(next)) return 'none'
+  return profileContent(previous) === profileContent(next) ? 'metadata' : 'content'
+}
 
 export const readNodeCatalog = (
   configText: string,

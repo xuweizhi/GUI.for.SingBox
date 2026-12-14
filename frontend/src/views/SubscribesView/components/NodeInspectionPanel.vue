@@ -22,6 +22,7 @@ import { resolveNodeGroup, nodeGroupNodeKey } from '@/utils/nodeGroup'
 import { inspectNodes, inspectionReport, type Finding } from '@/utils/nodeInspection'
 import { subscriptionNodeKey } from '@/utils/nodePreferences'
 import { downloadLocal } from '@/utils/nodeShare'
+import { latencyContext } from '@/views/HomeView/nodeHealth'
 import { nodeLatencyScheduler, type LatencyTaskHandle } from '@/views/HomeView/nodeLatencyScheduler'
 import NodeGroupForm from '@/views/NodeGroupsView/components/NodeGroupForm.vue'
 
@@ -229,6 +230,7 @@ async function retest(r: Finding) {
     return message.info('inspection.unavailable')
   task?.cancel()
   task = nodeLatencyScheduler.submit({
+    probeContext: latencyContext(kernel),
     nodes: names,
     url: settings.app.kernel.testUrl || DefaultTestURL,
     timeout: settings.app.kernel.testTimeout || DefaultTestTimeout,

@@ -147,6 +147,11 @@ func TestExecBackgroundCleansExpiredManagedLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	oldTime := time.Now().AddDate(0, 0, -2)
+	if err := os.Chtimes(oldLog, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
 	app := NewApp()
 	result := app.ExecBackground("/bin/sh", []string{"-c", "printf 'new\n'"}, "", "", ExecOptions{LogFile: logFilePath("core", time.Now())})
 	if !result.Flag {
@@ -199,5 +204,49 @@ func TestCoreLogRemainsReadableAcrossMidnight(t *testing.T) {
 	}
 	if got, err := NewApp().readCoreLog(); got != "previous day\n" || err != nil {
 		t.Fatalf("read active core log: %q %v", got, err)
+	}
+}
+
+func TestTailTaskLogSkipsLongAndMalformedRecordsAcrossBlocks(t *testing.T) {
+	backendFixtureBase(t)
+	path := logFilePath(scheduledTaskLogFileCategory, time.Now())
+	record := func(id string) string { return `{"id":"` + id + `"}` }
+	long := strings.Repeat("x", logReadBlock+7)
+	content := record("first") + "\r\n" + record(long) + "\n" +
+		strings.Repeat("x", maxLogRecord+1) + record("invalid suffix") + "\n\nmalformed\n" + record("last")
+	backendFixtureWrite(t, path, content)
+	logs, err := loadScheduledTaskWorkerLogs()
+	if err != nil || len(logs) != 3 || logs[0].ID != "last" || logs[1].ID != long || logs[2].ID != "first" {
+		t.Fatalf("wrong task log order or truncation: %d records, error %v", len(logs), err)
+	}
+	// A large sparse prefix must not be materialized when the tail suffices.
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Seek(1<<30, 0); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= scheduledTaskWorkerLogsMaxLen; i++ {
+		if _, err := f.WriteString("\n" + record(strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logs, err = loadScheduledTaskWorkerLogs()
+	if err != nil || len(logs) != scheduledTaskWorkerLogsMaxLen || logs[0].ID != "200" || logs[len(logs)-1].ID != "1" {
+		t.Fatalf("expected newest 200 records, got %d, error %v", len(logs), err)
+	}
+}
+
+func TestCleanupKeepsRecentlyWrittenCoreLogsAfterExit(t *testing.T) {
+	backendFixtureBase(t)
+	const old = "logs/core-2000-01-01.log"
+	backendFixtureWrite(t, old, "just exited\n")
+	if err := cleanupExpiredLogs(1, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := NewApp().readCoreLog(); err != nil || got != "just exited\n" {
+		t.Fatalf("lost recent core output %q, %v", got, err)
 	}
 }

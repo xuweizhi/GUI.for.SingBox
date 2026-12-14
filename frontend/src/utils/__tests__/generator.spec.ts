@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { withoutDefaultStrategies } from './profiles'
+
 const mockGetSubscribeById = vi.fn()
 const mockSubscribes: App.Subscription[] = []
 const mockNodeGroups: App.NodeGroup[] = []
@@ -100,7 +102,12 @@ describe('generateConfig dns servers', () => {
       const before = await generateConfigDocument(profile, async (config) => config)
       profile.script.code += '\n// Keep the existing configuration'
       const after = await generateConfigDocument(profile, async (config) => config)
-      expect(after).toEqual(before)
+      expect(after.text).toEqual(before.text)
+      expect(after.catalog.profileDigest).not.toBe(before.catalog.profileDigest)
+      expect(after.catalog).toEqual({
+        ...before.catalog,
+        profileDigest: after.catalog.profileDigest,
+      })
     } finally {
       vi.unstubAllGlobals()
     }
@@ -666,7 +673,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
     await expect(generateForWorker(input)).rejects.toThrow('WebUI')
   })
   it('retains subscription identity through renamed nodes, duplicate tags and pre-proxy variants', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [
       strategy('upstream', [subMember('hop')]),
       strategy('exit', [subMember('a'), subMember('b')], 'upstream'),
@@ -690,7 +697,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('filters individual members before reserving runtime tags or importing DNS', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     const selected = strategy('nodes', [
       { id: 'a-0', tag: 'shared', type: 'a' },
       { id: 'a-1', tag: 'keep', type: 'a' },
@@ -715,7 +722,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('retains a source-editor route to a generated subscription leaf and the injected DNS resolver', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     const target = strategy('choose', [subMember('s')])
     target.role = 'proxy'
     profile.outbounds = [target]
@@ -723,6 +730,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
     profile.route.rule_set = []
     profile.dns.servers = []
     profile.dns.rules = []
+    profile.dns.final = ''
     subscriptions([{ id: 's', nodes: [socks('leaf')] }])
     const baseline = await generateConfig(profile, configOptions)
     const edited = structuredClone(baseline)
@@ -738,7 +746,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('isolates same-named subscription resolvers, rewrites bootstrap references and leaves website DNS unchanged', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [strategy('nodes', [subMember('a'), subMember('b')])]
     const importedDns = {
       resolver: 'main',
@@ -781,7 +789,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('preserves manual node references to existing profile DNS and strategy tags', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [
       strategy('upstream', [subMember('up')]),
       strategy('manual', [subMember('manual')]),
@@ -813,7 +821,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('rewrites endpoint-backed DNS dependencies and avoids collisions with profile DNS tags', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.dns.servers.push({
       ...DefaultDnsServer(),
       id: 'reserved',
@@ -848,7 +856,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('gives manual DNS precedence and uses profile defaults while the subscription option is disabled', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [strategy('nodes', [subMember('a'), subMember('b')])]
     subscriptions(
       ['a', 'b'].map((id) => ({
@@ -874,7 +882,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('rejects unresolved or cyclic imported DNS dependencies with a subscription-specific error', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [strategy('nodes', [subMember('a')])]
     subscriptions([
       {
@@ -897,7 +905,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('splits native endpoints without leaking GUI metadata and preserves complete peer configuration', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [strategy('nodes', [subMember('a')])]
     const endpoint = {
       type: 'wireguard',
@@ -927,7 +935,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('gives each upstream an isolated leaf while keeping direct usage untouched', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [
       strategy('exit', [subMember('exit')]),
       strategy('up-a', [subMember('a')]),
@@ -959,7 +967,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('composes nested pre-proxy chains independently of group ordering', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [
       strategy('first', [subMember('a')]),
       strategy('second', [subMember('b')], 'first'),
@@ -980,7 +988,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('rejects deep mixed member/pre-proxy cycles and missing stable IDs', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [
       strategy('a', [groupMember('b')]),
       strategy('b', [groupMember('c')]),
@@ -992,7 +1000,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('blocks distinct Tailscale endpoints sharing a state directory across subscriptions', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     const ids = ['one', 'two']
     profile.outbounds = ids.map((id) => strategy(id, [subMember(id)]))
     subscriptions(
@@ -1012,7 +1020,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('supports endpoint detours and rejects shared stateful endpoint instances', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [
       strategy('upstream', [subMember('up')]),
       strategy('chain', [subMember('wg')], 'upstream'),
@@ -1051,7 +1059,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('retains source IDs, subscription DNS, and pre-proxy settings when the generated graph was not edited', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [
       strategy('upstream', [subMember('up')]),
       strategy('chain', [subMember('exit')], 'upstream'),
@@ -1077,7 +1085,7 @@ describe('subscription DNS, endpoints and chained strategies', () => {
   })
 
   it('retains native node edits, DNS transport options and chain detours after editing generated JSON', async () => {
-    const profile = createProfile()
+    const profile = withoutDefaultStrategies(createProfile())
     profile.outbounds = [
       strategy('upstream', [subMember('up')]),
       strategy('chain', [subMember('exit')], 'upstream'),
@@ -1151,6 +1159,13 @@ describe('native configuration preservation', () => {
       renamed.outbounds.find((entry: Recordable) => entry.tag === 'direct').domain_resolver,
     ).toBe('renamed')
     profile.dns.servers = profile.dns.servers.filter((server) => server !== dns)
+    await expect(generateConfig(profile, configOptions)).rejects.toThrow(
+      'route.default_domain_resolver',
+    )
+    profile.route.default_domain_resolver.server = ''
+    profile.dns.final = ''
+    await expect(generateConfig(profile, configOptions)).rejects.toThrow('domain_resolver')
+    delete profile.native!.outbounds!.find((entry) => entry.tag === 'direct')!.domain_resolver
     const removed = await generateConfig(profile, configOptions)
     expect(
       removed.dns.servers.some((server: Recordable) => ['custom', 'renamed'].includes(server.tag)),

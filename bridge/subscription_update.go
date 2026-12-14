@@ -55,6 +55,12 @@ func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdate(current subscr
 	if !preserveDNS {
 		subscribe.ImportedDns = extracted.DNS
 	}
+	// Match the browser: a non-empty encoded payload that yields no links
+	// must not replace the cache. Explicit empty arrays and filters remain valid.
+	encoded := false
+	if len(extracted.Proxies) > 0 {
+		_, encoded = extracted.Proxies[0]["base64"].(string)
+	}
 	proxies, err := w.applySubscriptionPluginsWithWorker(*subscribe, extracted.Proxies)
 	if err != nil {
 		return update, err
@@ -64,6 +70,9 @@ func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdate(current subscr
 		if err != nil {
 			return update, err
 		}
+	}
+	if encoded && len(proxies) == 0 {
+		return update, errors.New("no valid subscription links")
 	}
 	for index, proxy := range proxies {
 		if err = validateSubscriptionEntry(proxy, index); err != nil {
@@ -96,6 +105,12 @@ func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdate(current subscr
 		*subscribe = nextSubscription
 		proxies = nextProxies
 	}
+	if subscribe.ID != current.ID || subscribe.Path != current.Path || subscribe.Type != current.Type || subscribe.URL != current.URL {
+		return update, errors.New("subscription scripts cannot change the source or destination")
+	}
+	if !uniqueSubscriptionTags(proxies) {
+		return update, errors.New("duplicate subscription node tag")
+	}
 	for _, proxy := range proxies {
 		delete(proxy, "__id__")
 		delete(proxy, "__tmp__id__")
@@ -123,6 +138,31 @@ func cachedNodeClone(nodes []map[string]any) []map[string]any {
 	var copy []map[string]any
 	_ = json.Unmarshal(data, &copy)
 	return copy
+}
+
+// Check all records, including disabled subscriptions and read-only sources.
+func saveSubscriptionUpdates(records []subscriptionConfig, updates []preparedSubscriptionUpdate) error {
+	owners := make(map[string]int, len(records))
+	for _, sub := range records {
+		owners[resourcePathKey(sub.Path)]++
+		if sub.Type == "File" {
+			owners[resourcePathKey(sub.URL)]++
+		}
+	}
+	targets := make([]string, 0, len(updates))
+	for _, update := range updates {
+		if !update.WriteCache {
+			continue
+		}
+		targets = append(targets, update.CachePath)
+		if owners[resourcePathKey(update.CachePath)] != 1 {
+			return errors.New("subscription cache path is shared with another cache or source")
+		}
+	}
+	if err := checkResourceTargets(subscribesFilePath, targets...); err != nil {
+		return err
+	}
+	return commitSubscriptionUpdates(updates, func() error { return saveSubscriptions(records) })
 }
 
 // Cache files and their metadata form one logical update. Atomic file writes

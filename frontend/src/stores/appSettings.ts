@@ -34,8 +34,9 @@ import {
 } from '@/enums/app'
 import i18n, { loadLocale } from '@/lang'
 import { useAppStore } from '@/stores'
-import { debounce, deepClone } from '@/utils'
+import { debounce, deepClone, message } from '@/utils'
 import { normalizeCustomFontPresets, syncCustomFontStylesheets } from '@/utils/fontPresets'
+import { EditConflict, mergeEdits } from '@/utils/mergeEdits'
 
 const VALID_UI_STYLES = new Set<string>(Object.values(UiStyle))
 const VALID_NAV_LAYOUTS = new Set<string>(Object.values(NavLayout))
@@ -142,7 +143,9 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
   const appStore = useAppStore()
 
   let latestUserSettings: string | undefined
+  let diskRevision = 'missing'
   let pendingSave = Promise.resolve()
+  let session = 0
   type LoginAppearance = Partial<Pick<App.AppSettings, 'lang' | 'theme'>>
   const loginChoiceKey = 'gfs.login.pendingAppearance'
   let loginChoices: LoginAppearance = {}
@@ -225,7 +228,8 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
 
   const defaultSettings = deepClone(app.value)
 
-  const saveAppSettings = debounce(() => {
+  const saveSettings = async (active: number) => {
+    if (session !== active || latestUserSettings === undefined) return
     const days = Number(app.value.log?.retentionDays)
     const normalizedDays = Number.isFinite(days)
       ? Math.min(3650, Math.max(1, Math.trunc(days)))
@@ -233,17 +237,53 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
     if (app.value.log && app.value.log.retentionDays !== normalizedDays) {
       app.value.log.retentionDays = normalizedDays
     }
-    const config = stringify(app.value)
-    const save = pendingSave.then(async () => {
-      if (latestUserSettings === config) return
-      await WriteFile(UserFilePath, config)
-      latestUserSettings = config
-    })
+    const draft = deepClone(app.value)
+    let content = stringify(draft)
+    if (latestUserSettings === content) return
+    try {
+      await WriteFile(UserFilePath, content, { ExpectedSHA256: diskRevision })
+    } catch (error) {
+      // Only retry a version conflict. Rebase the edits on the actual saved
+      // file and compare its exact bytes again in case another writer wins.
+      if (session !== active) throw error
+      const raw = await ReadFile(UserFilePath)
+      const revision = sha256(raw).toString()
+      if (diskRevision === revision || session !== active) throw error
+      const remote = parse(raw)
+      if (!remote || typeof remote !== 'object' || Array.isArray(remote)) throw error
+      const merged = mergeEdits(parse(latestUserSettings), draft, remote)
+      content = stringify(merged)
+      if (content !== raw) await WriteFile(UserFilePath, content, { ExpectedSHA256: revision })
+      if (session !== active) return
+      // An edit typed while awaiting the RPC belongs to the next save.
+      app.value = mergeEdits(draft, deepClone(app.value), merged)
+    }
+    if (session !== active) return
+    diskRevision = sha256(content).toString()
+    latestUserSettings = content
+  }
+
+  const enqueueSave = () => {
+    const active = session
+    const save = pendingSave.then(() => saveSettings(active))
     pendingSave = save.catch(() => undefined)
     return save
-  }, 500)
+  }
+  const saveAppSettings = debounce(enqueueSave, 500)
+  const flushSettings = () => {
+    saveAppSettings.cancel()
+    return enqueueSave()
+  }
+  const stopSession = () => {
+    ++session
+    latestUserSettings = undefined
+    saveAppSettings.cancel()
+  }
 
   const setupAppSettings = async () => {
+    stopSession()
+    const active = session
+    await pendingSave
     const exists = await FileExists(UserFilePath)
     const data = exists ? await ReadFile(UserFilePath) : undefined
     let parsedSettings: unknown = {}
@@ -322,6 +362,7 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
 
     const normalizedSettings = stringify(settings)
     shouldPersist ||= normalizedSettings !== originalSettings
+    if (active !== session) return
     if (shouldPersist) {
       try {
         await WriteFile(UserFilePath, normalizedSettings, {
@@ -333,6 +374,8 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
           throw error
       }
     }
+    if (active !== session) return
+    diskRevision = sha256(shouldPersist ? normalizedSettings : data!).toString()
     latestUserSettings = normalizedSettings
     app.value = settings
     loginChoices = {}
@@ -488,7 +531,13 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
     app,
     () => {
       if (latestUserSettings !== undefined) {
-        saveAppSettings().catch((error) => console.error('Failed to save user settings:', error))
+        const active = session
+        saveAppSettings().catch((error) => {
+          if (active === session)
+            message.error(
+              error instanceof EditConflict ? i18n.global.t('common.editConflict') : error,
+            )
+        })
       }
     },
     { deep: true },
@@ -513,5 +562,13 @@ export const useAppSettingsStore = defineStore('app-settings', () => {
     }
   }
 
-  return { setupAppSettings, app, themeMode, previewLoginAppearance }
+  return {
+    setupAppSettings,
+    flushSettings,
+    getRevision: () => diskRevision,
+    stopSession,
+    app,
+    themeMode,
+    previewLoginAppearance,
+  }
 })

@@ -22,11 +22,13 @@ interface Props {
   columns: Column[]
   dataSource: Record<string, any>[]
   sort?: string
+  rowKey?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   menu: () => [],
   sort: undefined,
+  rowKey: 'id',
 })
 const emit = defineEmits<{ 'row-click': [record: Recordable] }>()
 const bindMenuRecord = (items: App.Menu[], record: Recordable): App.Menu[] =>
@@ -173,7 +175,7 @@ onUnmounted(() => observer?.disconnect())
         <tbody v-if="tableData.length">
           <tr
             v-for="record in tableData"
-            :key="record.id"
+            :key="record[rowKey]"
             v-menu="bindMenuRecord(menu, record)"
             class="transition-all duration-200"
             @click="handleRowClick($event, record)"

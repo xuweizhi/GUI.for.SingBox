@@ -5,6 +5,47 @@ export const processedSubscriptionPath = (id: string, source: string) => {
   return path === source ? path + '.nodes.json' : path
 }
 
+export function nodeReferences(nodes: Recordable[], dns?: Recordable[]) {
+  const refs: { tag: string; owner: string; rename: (next: string) => void }[] = []
+  for (const node of [...nodes, ...(dns || [])]) {
+    const owner = node.tag
+    for (const key of ['detour', 'default', 'endpoint']) {
+      const tag = node[key]
+      if (typeof tag === 'string' && tag)
+        refs.push({
+          tag,
+          owner,
+          rename: (next) => {
+            node[key] = next
+          },
+        })
+    }
+    if (Array.isArray(node.outbounds)) {
+      node.outbounds.forEach((tag: string, i: number) => {
+        refs.push({
+          tag,
+          owner,
+          rename: (next) => {
+            node.outbounds[i] = next
+          },
+        })
+      })
+    }
+  }
+  return refs
+}
+
+export const renameSubscriptionReferences = (
+  proxies: Recordable[],
+  dns: Recordable[] | undefined,
+  renamed: Map<string, string>,
+) => {
+  for (const ref of nodeReferences(proxies, dns)) {
+    const replacement = renamed.get(ref.tag)
+    if (replacement) ref.rename(replacement)
+  }
+}
+
 export const prefixSubscriptionReferences = (
   proxies: Recordable[],
   dns: App.Subscription['importedDns'],
@@ -14,17 +55,37 @@ export const prefixSubscriptionReferences = (
   const renamed = new Map(
     proxies.map(({ tag }) => [tag, tag.startsWith(prefix) ? tag : prefix + tag]),
   )
-  const reference = (tag: string) => renamed.get(tag) || tag
   proxies.forEach((proxy) => {
-    proxy.tag = reference(proxy.tag)
-    if (proxy.detour) proxy.detour = reference(proxy.detour)
-    if (proxy.default) proxy.default = reference(proxy.default)
-    if (Array.isArray(proxy.outbounds)) proxy.outbounds = proxy.outbounds.map(reference)
+    proxy.tag = renamed.get(proxy.tag)
   })
-  dns?.servers.forEach((server) => {
-    if (server.endpoint) server.endpoint = reference(server.endpoint)
-    if (server.detour) server.detour = reference(server.detour)
-  })
+  renameSubscriptionReferences(proxies, dns?.servers, renamed)
+}
+
+export const duplicateNodeTag = (nodes: Recordable[]) => {
+  const seen = new Set<string>()
+  for (const { tag } of nodes) {
+    if (seen.has(tag)) return tag as string
+    seen.add(tag)
+  }
+}
+
+// Input can be cleaned up by a filter, script or the raw editor. Check uniqueness
+// on the final set, before the cache or its metadata can be replaced.
+export const validateSubscriptionChanges = (
+  before: Recordable[],
+  after: Recordable[],
+  dns?: App.Subscription['importedDns'],
+) => {
+  const duplicate = duplicateNodeTag(after)
+  if (duplicate) throw new Error(`Duplicate node tags in subscription: ${duplicate}`)
+  const removed = new Set(before.map((node) => node.tag))
+  for (const { tag } of after) removed.delete(tag)
+  if (!removed.size) return
+  // Preserve intentional references to external profile strategies. Only the
+  // targets we know were previously local are unsafe to drop or rename.
+  for (const { tag, owner } of nodeReferences(after, dns?.servers)) {
+    if (removed.has(tag)) throw new Error(`"${owner}" still references removed node "${tag}"`)
+  }
 }
 
 /** Subscription cache metadata must never reach the sing-box configuration. */

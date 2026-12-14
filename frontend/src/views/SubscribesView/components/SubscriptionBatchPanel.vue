@@ -20,6 +20,7 @@ import {
   type BatchPhase,
   type BatchItem,
 } from '@/utils/subscriptionBatch'
+import { latencyContext } from '@/views/HomeView/nodeHealth'
 import { nodeLatencyScheduler, type LatencyTaskHandle } from '@/views/HomeView/nodeLatencyScheduler'
 
 const props = defineProps<{
@@ -193,6 +194,7 @@ async function checkChanges() {
       failure = 0
     if (names.length) {
       task = nodeLatencyScheduler.submit({
+        probeContext: latencyContext(kernel),
         nodes: names,
         url: settings.app.kernel.testUrl || DefaultTestURL,
         timeout: settings.app.kernel.testTimeout || DefaultTestTimeout,

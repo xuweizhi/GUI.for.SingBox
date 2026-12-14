@@ -22,7 +22,10 @@ import {
 } from '@/utils'
 import { shareNode, type ShareResult } from '@/utils/nodeShare'
 import {
+  duplicateNodeTag,
   extractSubscriptionConfig,
+  nodeReferences,
+  renameSubscriptionReferences,
   isSubscriptionEndpoint,
   validateSubscriptionEntries,
 } from '@/utils/subscriptionConfig'
@@ -118,6 +121,13 @@ const pendingAssignments = ref<{ groupId: string; nodeId: string }[]>([])
 const handleDeleteProxy = async (record: App.Subscription['proxies'][number]) => {
   try {
     await initAllFieldsProxies()
+    const refs = nodeReferences(allFieldsProxies.value, sub.value.importedDns?.servers).filter(
+      (ref) => ref.tag === record.tag && ref.owner !== record.tag,
+    )
+    if (refs.length) {
+      message.error(t('profileSimple.inUse', [record.tag, refs.map((ref) => ref.owner).join(', ')]))
+      return
+    }
     sub.value.proxies = sub.value.proxies.filter((node) => node.id !== record.id)
     allFieldsProxies.value = allFieldsProxies.value.filter((node) => node.tag !== record.tag)
     pendingAssignments.value = pendingAssignments.value.filter((item) => item.nodeId !== record.id)
@@ -177,13 +187,21 @@ const generateMenus = (record: App.Subscription['proxies'][0]): App.Menu[] => [
 
 const handleCancel = inject('cancel') as any
 const handleSubmit = inject('submit') as any
-useFormDraft(() => [sub.value.proxies, pendingAssignments.value])
+const { resetBaseline, isDirty } = useFormDraft(() => [
+  sub.value.proxies,
+  pendingAssignments.value,
+  allFieldsProxies.value,
+  sub.value.importedDns,
+])
 
 const handleSave = async () => {
   if (loading.value) return
   loading.value = true
   try {
     await initAllFieldsProxies()
+    if (allFieldsProxies.value.length !== sub.value.proxies.length) {
+      throw new Error(t('subscribe.ambiguousCache'))
+    }
     const entries = new Map(allFieldsProxies.value.map((entry) => [entry.tag, entry]))
     const sorted = sub.value.proxies.map((proxy) => {
       const entry = entries.get(proxy.tag)
@@ -197,7 +215,6 @@ const handleSave = async () => {
     })
     handleSubmit()
   } catch (error: any) {
-    console.log(error)
     message.error(error)
   } finally {
     loading.value = false
@@ -222,16 +239,26 @@ const handleSwitchEditMode = (nextMode: string) => {
   nodeErrorMessage.value = ''
   if (mode === 'json') {
     const built = buildSingBoxOutbound(nodeDraft.value)
-    if (built.ok) {
-      details.value = JSON.stringify(built.outbound, null, 2)
+    if (built.ok) details.value = JSON.stringify(built.outbound, null, 2)
+    // An empty form can always start in JSON mode. Keep the original JSON
+    // accessible when an imported node cannot be represented by this form.
+    else if (nodeDraft.value.original) {
+      nodeErrorField.value = built.field
+      nodeErrorMessage.value = t(built.error)
+      return
     }
   } else if (details.value?.trim()) {
     try {
       const parsed = JSON.parse(details.value)
       const converted = outboundToCustomNodeDraft(parsed)
-      if (converted) nodeDraft.value = converted
-    } catch {
-      // keep current form draft if JSON is incomplete
+      if (!converted) {
+        message.warn(t('subscribe.customNode.unsupportedProtocol'))
+        return
+      }
+      nodeDraft.value = converted
+    } catch (error: any) {
+      message.error(error.message || error)
+      return
     }
   }
   editMode.value = mode
@@ -263,8 +290,14 @@ const onEditEnd = async () => {
       throw new Error(t('subscribe.duplicateNodeTag', [proxy.tag]))
     }
     await initAllFieldsProxies()
+    if (
+      editId.value &&
+      (!allFieldsProxies.value.some((node) => node.tag === editId.value) ||
+        !sub.value.proxies.some((node) => node.tag === editId.value))
+    ) {
+      throw new Error(t('subscribe.ambiguousCache'))
+    }
   } catch (error: any) {
-    console.log(error)
     message.error(error.message || error)
     return false
   }
@@ -274,6 +307,13 @@ const onEditEnd = async () => {
 
   if (allFieldsProxiesIdx !== -1 && subProxiesIdx !== -1) {
     allFieldsProxies.value.splice(allFieldsProxiesIdx, 1, proxy)
+    if (proxy.tag !== editId.value) {
+      renameSubscriptionReferences(
+        allFieldsProxies.value,
+        sub.value.importedDns?.servers,
+        new Map([[editId.value, proxy.tag]]),
+      )
+    }
     sub.value.proxies.splice(subProxiesIdx, 1, {
       ...sub.value.proxies[subProxiesIdx]!,
       tag: proxy.tag,
@@ -299,8 +339,13 @@ const initAllFieldsProxies = () => {
     snapshot = await readContent()
     const content = snapshot.raw ?? '[]'
     const extracted = extractSubscriptionConfig(JSON.parse(content))
+    if (duplicateNodeTag(extracted.outbounds) || duplicateNodeTag(sub.value.proxies)) {
+      throw new Error(t('subscribe.ambiguousCache'))
+    }
+    const wasDirty = isDirty()
     allFieldsProxies.value = extracted.outbounds
     if (extracted.importedDns) sub.value.importedDns = extracted.importedDns
+    if (!wasDirty) resetBaseline()
   })().catch((error) => {
     loaded = undefined
     throw error

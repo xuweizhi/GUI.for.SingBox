@@ -15,6 +15,7 @@ import {
   destroyWebsocket,
   probeApiAvailability,
 } from '@/api/kernel'
+import { setRuntimeController } from '@/api/runtimeController'
 import {
   ApplyCoreCandidate,
   CoreApplySnapshot,
@@ -25,15 +26,14 @@ import {
   ExecBackground,
   AbsolutePath,
   FileExists,
-  MoveFile,
   ReadFile,
   RemoveFile,
   WriteFile,
 } from '@/bridge'
+import { ProfilesFilePath, UserFilePath } from '@/constant/app'
 import {
   CoreApplyJournal,
   CoreConfigFilePath,
-  CoreConfigBackupFilePath,
   CoreConfigStagedFilePath,
   CorePidFilePath,
   CoreWorkingDirectory,
@@ -64,18 +64,22 @@ import {
   getKernelRuntimeEnv,
   eventBus,
   sleep,
-  replaceFileWithRollback,
 } from '@/utils'
 import { explainCoreConfigCheckError } from '@/utils/coreConfigValidation'
 import { profileUsesSubscription, getNodeGroupDependencies } from '@/utils/nodeGroup'
 import {
   legacyNodeKeys,
+  makeNodeCatalog,
+  profileFingerprint,
   profileNodeKey,
   readNodeCatalog,
   type NodeCatalog,
 } from '@/utils/nodePreferences'
 
 import type { CoreApiConfig, CoreApiProxy } from '@/types/kernel'
+
+import { useResourceVersions } from './resourceVersions'
+import { patchRuntimeDocument } from './runtimeDocument'
 
 const CORE_START_TIMEOUT = 30_000
 
@@ -97,6 +101,12 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
   const rulesetsStore = useRulesetsStore()
   const nodeGroupsStore = useNodeGroupsStore()
   const appSettingsStore = useAppSettingsStore()
+  const resources = useResourceVersions()
+  const loadedRevisions = () => ({
+    ...resources.versions,
+    [ProfilesFilePath]: profilesStore.getRevision(),
+    [UserFilePath]: appSettingsStore.getRevision(),
+  })
 
   /** RESTful API */
   const config = ref<CoreApiConfig>({
@@ -114,6 +124,14 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
   })
 
   let runtimeProfile: App.Profile | undefined
+  let installedText = ''
+  const controllerError = ref(false)
+  const clearInstalled = () => {
+    runtimeProfile = undefined
+    installedText = ''
+    controllerError.value = false
+    setRuntimeController()
+  }
 
   const proxies = ref<Record<string, CoreApiProxy>>({})
 
@@ -134,49 +152,41 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       tag,
     )
 
-  const refreshConfig = async () => {
+  const readInstalled = async () => {
+    if (runtimeProfile && installedText) return
     const revision = refreshRevision
-    const _config = await getConfigs()
+    const txt = await ReadFile(CoreConfigFilePath)
+    const catalogText = await ReadFile(catalogPath).catch(() => '')
     if (revision !== refreshRevision) return
-
-    if (!runtimeProfile) {
-      const txt = await ReadFile(CoreConfigFilePath)
-      const catalogText = await ReadFile(catalogPath).catch(() => '')
-      if (revision !== refreshRevision) return
-      nodeCatalog.value = readNodeCatalog(txt, catalogText)
-      const installed = JSON.parse(txt)
-      const detours = new Map<string, string>()
-      for (const node of [...(installed.outbounds ?? []), ...(installed.endpoints ?? [])]) {
-        if (node.tag && node.detour) detours.set(node.tag, node.detour)
-      }
-      nodeDetours.value = detours
-      runtimeProfile = restoreProfile(installed)
-      const profile = profilesStore.currentProfile
-      if (profile) {
-        const _profile = deepClone(profile)
-        _profile.inbounds.forEach((inbound) => {
-          const runtimeInbound = runtimeProfile?.inbounds.find((v) => v.tag === inbound.tag)
-          if (runtimeInbound) {
-            runtimeInbound.id = inbound.id
-          } else {
-            inbound.enable = false
-            runtimeProfile?.inbounds.push(inbound)
-          }
-        })
-        runtimeProfile.id = _profile.id
-        runtimeProfile.preset = _profile.preset
-        runtimeProfile.primary_proxy_outbound = _profile.primary_proxy_outbound
-        runtimeProfile.outbounds = _profile.outbounds
-        runtimeProfile.native = _profile.native
-        runtimeProfile.experimental = _profile.experimental
-        runtimeProfile.dns = _profile.dns
-        runtimeProfile.route = _profile.route
-        runtimeProfile.mixin = _profile.mixin
-        runtimeProfile.script = _profile.script
+    const installed = JSON.parse(txt)
+    installedText = txt
+    setRuntimeController(installed)
+    nodeCatalog.value = readNodeCatalog(txt, catalogText)
+    const detours = new Map<string, string>()
+    for (const node of [...(installed.outbounds ?? []), ...(installed.endpoints ?? [])]) {
+      if (node.tag && node.detour) detours.set(node.tag, node.detour)
+    }
+    nodeDetours.value = detours
+    const restored = restoreProfile(installed)
+    const profile = profilesStore.currentProfile
+    restored.id = nodeCatalog.value?.profileId ?? profile?.id ?? restored.id
+    if (profile && profile.id === restored.id) {
+      for (const item of profile.inbounds) {
+        const runtime = restored.inbounds.find((v) => v.tag === item.tag && v.type === item.type)
+        if (runtime) runtime.id = item.id
+        else restored.inbounds.push({ ...deepClone(item), enable: false })
       }
     }
+    runtimeProfile = restored
+  }
 
+  const refreshConfig = async () => {
+    const revision = refreshRevision
+    await readInstalled()
+    if (!runtimeProfile || revision !== refreshRevision) return
+    const _config = await getConfigs()
     if (revision !== refreshRevision) return
+    controllerError.value = false
     // sing-box can return "Rule" when default_mode is omitted. Keep custom mode names intact.
     const mode = _config.mode?.toLowerCase()
     config.value = {
@@ -285,12 +295,14 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
 
     assertCoreIdle()
     const previous = runtimeProfile
-    if (runtimeProfile) runtimeProfile = deepClone(runtimeProfile)
+    if (!previous || !installedText) throw new Error('Installed configuration is unavailable')
+    const pid = corePid.value
+    runtimeProfile = deepClone(previous)
     try {
       fieldHandlerMap[field]?.()
-      await restartCore(undefined, true)
+      await applyCore({ keepRuntimeProfile: true, previous })
     } catch (error) {
-      runtimeProfile = previous
+      if (corePid.value === pid) runtimeProfile = previous
       throw error
     }
   }
@@ -340,29 +352,48 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     running.value = false
     corePid.value = -1
     coreStateLoading.value = false
-    runtimeProfile = undefined
+    clearInstalled()
     nodeCatalog.value = undefined
     nodeDetours.value = new Map()
     proxies.value = {}
     resetConfig()
   }
-  const attachCore = async (pid: number, preservePending = false) => {
+  const attachCore = async (pid: number, preservePending = false): Promise<void> => {
     const generation = processGeneration
+    const pending = preservePending && (needRestart.value || pendingAtDisconnect)
+    clearInstalled()
     try {
+      await readInstalled()
+      if (generation !== processGeneration) return
       await Promise.all([refreshConfig(), refreshProviderProxies()])
       if (generation !== processGeneration) return
       initWebsocket(checkDisconnectedCore)
-      corePid.value = pid
-      running.value = true
-      // Replacing a binary does not apply any pending profile edits. The old
-      // process may have reported its exit before the replacement was ready.
-      if (!preservePending) needRestart.value = false
-      else if (pendingAtDisconnect) markPending()
-      pendingAtDisconnect = false
     } catch (error) {
-      if (generation === processGeneration) detachCore()
-      throw error
+      if (generation !== processGeneration) return
+      // A controller failure does not imply process exit. A second launch
+      // would overwrite the configuration of a still running service.
+      const live = await findOwnedCore().catch(() => pid)
+      if (generation !== processGeneration) return
+      if (live <= 0) {
+        await onCoreStopped(generation)
+        return
+      }
+      if (live !== pid) return attachCore(live, true)
+      controllerError.value = true
+      logsStore.recordKernelLog('Core controller unavailable: ' + String(error))
     }
+    corePid.value = pid
+    running.value = true
+    const catalog = nodeCatalog.value
+    const saved = profilesStore.currentProfile
+    const changed =
+      catalog &&
+      (catalog.pending ||
+        catalog.profileId !== saved?.id ||
+        (catalog.profileDigest && saved && catalog.profileDigest !== profileFingerprint(saved)))
+    if (pending || changed) markPending()
+    else needRestart.value = false
+    pendingAtDisconnect = false
   }
 
   const initCoreState = async () => {
@@ -391,6 +422,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
   const runCoreProcess = async (
     isAlpha: boolean,
     generation: number,
+    candidate: Candidate,
     onSpawn: (process: StartedCore) => void,
   ) => {
     let stopped = false
@@ -409,6 +441,11 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
         await onCoreStopped(generation)
       },
       {
+        Candidate: {
+          operation: candidate.path.slice(CoreConfigStagedFilePath.length + 1),
+          catalog: candidate.catalog,
+          revisions: candidate.revisions,
+        },
         PidFile: CorePidFilePath,
         LogFile: getCoreLogFilePath(),
         Env: getKernelRuntimeEnv(isAlpha),
@@ -460,6 +497,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       nodeDetours.value = new Map()
       corePid.value = -1
       running.value = false
+      clearInstalled()
       pendingAtDisconnect = !stopping.value && needRestart.value
       needRestart.value = false
       destroyWebsocket()
@@ -483,7 +521,6 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       ++processGeneration
       ++refreshRevision
       destroyWebsocket()
-      runtimeProfile = undefined
       await attachCore(pid, true)
     }
   }
@@ -518,7 +555,13 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       ],
       (key, value) => (key === 'updating' ? undefined : value),
     )
-  const prepareCore = async (generation: number, _profile?: App.Profile) => {
+  const prepareCore = async (
+    generation: number,
+    _profile?: App.Profile,
+    previous?: App.Profile,
+  ) => {
+    await appSettingsStore.flushSettings()
+    const revisions = loadedRevisions()
     const version = configurationVersion()
     const path =
       CoreConfigStagedFilePath +
@@ -533,14 +576,31 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
 
     let stagedConfig: unknown
     try {
-      const catalog = await generateConfigFile(
-        deepClone(profile),
-        async (config) => {
-          stagedConfig = await pluginsStore.onBeforeCoreStartTrigger(config, profile)
-          return stagedConfig
-        },
-        path,
-      )
+      const beforeWrite = async (config: Recordable) => {
+        const processed = await pluginsStore.onBeforeCoreStartTrigger(config, profile)
+        stagedConfig = processed
+        return processed
+      }
+      let catalog: NodeCatalog | undefined
+      if (previous) {
+        const config = patchRuntimeDocument(installedText, previous, profile)
+        const processed = await beforeWrite(config)
+        const text = JSON.stringify(processed, null, 2)
+        const old = nodeCatalog.value
+        const keys = new Map<string, string>()
+        for (const node of [...(processed.outbounds ?? []), ...(processed.endpoints ?? [])]) {
+          const key = nodeKeys.value.get(node.tag)
+          if (key) keys.set(node.tag, key)
+        }
+        catalog = {
+          ...old,
+          ...makeNodeCatalog(text, old?.profileId || profile.id, keys),
+          pending: old?.pending || needRestart.value,
+        }
+        await WriteFile(path, text, { ExpectedSHA256: 'missing' })
+      } else {
+        catalog = await generateConfigFile(deepClone(profile), beforeWrite, path)
+      }
       await Exec(
         coreFilePath,
         [
@@ -575,7 +635,14 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
               ),
             }
           : catalog
-      return { path, catalog: verified, isAlpha, version }
+      return {
+        path,
+        catalog: verified,
+        isAlpha,
+        version,
+        revisions,
+        controllerConfig: stagedConfig as Recordable,
+      }
     } catch (error) {
       await RemoveFile(path).catch(() => undefined)
       throw error
@@ -583,7 +650,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
   }
   type Candidate = Awaited<ReturnType<typeof prepareCore>>
 
-  const doStartCore = async (_profile?: App.Profile, candidate?: Candidate) => {
+  const doStartCore = async (_profile?: App.Profile) => {
     if (running.value) throw 'The core is already running'
     if (starting.value) throw 'The core is already starting'
     starting.value = true
@@ -591,50 +658,38 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     ++refreshRevision
     let startedProcess: StartedCore | undefined
     try {
-      if (await probeApiAvailability().catch(() => false)) {
-        const pid = await findOwnedCore()
-        if (generation !== processGeneration) throw new Error('Core startup cancelled')
-        if (pid <= 0) throw new Error('The controller belongs to another process')
-        await attachCore(pid)
+      const owned = await findOwnedCore()
+      if (generation !== processGeneration) throw new Error('Core startup cancelled')
+      if (owned > 0) {
+        await attachCore(owned)
         return
       }
+      clearInstalled()
+      if (await probeApiAvailability().catch(() => false))
+        throw new Error('The controller belongs to another process')
 
       logsStore.clearKernelLog()
-
-      if (!_profile) runtimeProfile = undefined
-      const { path, catalog, isAlpha } = candidate ?? (await prepareCore(generation, _profile))
+      const candidate = await prepareCore(generation, _profile)
+      const { path, catalog, isAlpha } = candidate
       try {
         if (generation !== processGeneration) throw new Error('Core startup cancelled')
+        if (!catalog) throw new Error('Missing candidate catalog')
         if (
           (await FileExists(CoreApplyJournal)) ||
           (await FileExists('data/.core-upgrade/pending.json'))
         )
           throw new Error('Unfinished core recovery. Verify the runtime files before starting.')
         if (generation !== processGeneration) throw new Error('Core startup cancelled')
-        await replaceFileWithRollback(
-          {
-            activePath: CoreConfigFilePath,
-            replacementPath: path,
-            backupPath: CoreConfigBackupFilePath,
-          },
-          { exists: FileExists, move: MoveFile, remove: RemoveFile },
-        )
-      } catch (error) {
+        setRuntimeController(candidate.controllerConfig)
+        startedProcess = await runCoreProcess(isAlpha, generation, candidate, (process) => {
+          startedProcess = process
+        })
+      } finally {
         await RemoveFile(path).catch(() => undefined)
-        throw error
       }
-      if (generation !== processGeneration) throw new Error('Core startup cancelled')
-      nodeCatalog.value = catalog
-      if (catalog) {
-        await WriteFile(catalogPath, JSON.stringify(catalog)).catch((error) =>
-          logsStore.recordKernelLog(String(error)),
-        )
-      }
-      startedProcess = await runCoreProcess(isAlpha, generation, (process) => {
-        startedProcess = process
-      })
       await onCoreStarted(startedProcess)
     } catch (error) {
+      if (generation === processGeneration && !running.value) clearInstalled()
       if (startedProcess && startedProcess.generation === processGeneration) {
         let cleanupError: unknown
         if (!startedProcess.exited()) {
@@ -698,9 +753,11 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     keepRuntimeProfile = false,
     maintenance = false,
     automatic = false,
+    previous,
   }: {
     cleanupTask?: () => Promise<any>
     keepRuntimeProfile?: boolean
+    previous?: App.Profile
     maintenance?: boolean
     automatic?: boolean
   }) => {
@@ -712,18 +769,25 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     let candidate: Candidate | undefined
     try {
       // Maintenance actions may replace the executable. They validate after cleanup.
-      if (!maintenance && !cleanupTask && !hasLifecycleHooks()) {
+      if (!maintenance && !cleanupTask) {
         if (!running.value) throw new Error('The core is not running')
         const pid = corePid.value
-        const snapshot = keepRuntimeProfile
-          ? undefined
-          : await CoreApplySnapshot().catch(async (error) => {
-              if (session === sessionRevision) await reconcileCore()
-              throw error
-            })
-        if (snapshot && pid > 0 && snapshot.pid !== pid)
+        const hooks = hasLifecycleHooks()
+        await appSettingsStore.flushSettings()
+        const snapshot = await CoreApplySnapshot().catch(async (error) => {
+          if (session === sessionRevision) await reconcileCore()
+          throw error
+        })
+        if (pid > 0 && snapshot.pid !== pid)
           throw new Error('Core process changed. Refresh before applying.')
-        candidate = await prepareCore(generation, profile)
+        if (keepRuntimeProfile && !installedText)
+          throw new Error('Installed configuration is unavailable')
+        candidate = await prepareCore(
+          generation,
+          profile,
+          keepRuntimeProfile ? previous || profile : undefined,
+        )
+        if (hooks) await pluginsStore.onBeforeCoreStopTrigger()
         const owned = await findOwnedCore()
         if (
           owned <= 0 ||
@@ -734,53 +798,66 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
           candidate.version !== configurationVersion()
         )
           throw new Error('Core or configuration changed during validation')
-        if (snapshot) {
-          if (!candidate.catalog) throw new Error('Missing candidate catalog')
-          // The server owns the transition. Keep the current process's exit
-          // callback valid if the candidate leaves the process in place.
-          applyingCandidate = true
-          ++refreshRevision
-          const operation = candidate.path.slice(CoreConfigStagedFilePath.length + 1)
-          const result = await ApplyCoreCandidate(
-            snapshot,
-            operation,
-            candidate.catalog.profileId,
-            candidate.catalog,
-            automatic,
+        if (!candidate.catalog) throw new Error('Missing candidate catalog')
+        // The server owns the transition. Keep the current process's exit
+        // callback valid if the candidate leaves the process in place.
+        applyingCandidate = true
+        ++refreshRevision
+        const operation = candidate.path.slice(CoreConfigStagedFilePath.length + 1)
+        const result = await ApplyCoreCandidate(
+          snapshot,
+          operation,
+          candidate.catalog.profileId,
+          candidate.catalog,
+          automatic,
+          keepRuntimeProfile ? undefined : candidate.revisions,
+        )
+          .finally(() => {
+            applyingCandidate = false
+          })
+          .catch(async (error) => {
+            if (session === sessionRevision) await reconcileCore()
+            throw error
+          })
+        if (session !== sessionRevision) return
+        clearInstalled()
+        if (result.state === 'unchanged') {
+          await refreshConfig()
+          if (
+            !keepRuntimeProfile &&
+            session === sessionRevision &&
+            candidate.version === configurationVersion()
           )
-            .finally(() => {
-              applyingCandidate = false
-            })
-            .catch(async (error) => {
-              if (session === sessionRevision) await reconcileCore()
-              throw error
-            })
-          if (session !== sessionRevision) return
-          runtimeProfile = undefined
-          if (result.state === 'unchanged') {
-            await refreshConfig()
-            if (session === sessionRevision && candidate.version === configurationVersion())
-              needRestart.value = false
-            return
-          }
-          ++processGeneration
-          destroyWebsocket()
-          await attachCore(result.pid)
-          if (result.state === 'restored') {
-            markPending()
-            throw new Error('Core startup failed. The previous configuration was restored.')
-          }
-          if (candidate.version !== configurationVersion()) markPending()
+            needRestart.value = false
           return
         }
+        ++processGeneration
+        destroyWebsocket()
+        if (hooks) await pluginsStore.onCoreStoppedTrigger()
+        if (session !== sessionRevision) return
+        await attachCore(result.pid, keepRuntimeProfile)
+        if (hooks && running.value && session === sessionRevision)
+          await pluginsStore.onCoreStartedTrigger()
+        if (result.state === 'restored') {
+          if (!keepRuntimeProfile) markPending()
+          throw new Error('Core startup failed. The previous configuration was restored.')
+        }
+        if (candidate.version !== configurationVersion()) markPending()
+        return
       }
       await doStopCore()
       if (session !== sessionRevision) return
       await cleanupTask?.()
       if (session !== sessionRevision) return
-      await doStartCore(profile, candidate)
+      await doStartCore(profile)
     } catch (error) {
-      if (session === sessionRevision && running.value && !maintenance && !cleanupTask)
+      if (
+        session === sessionRevision &&
+        running.value &&
+        !maintenance &&
+        !cleanupTask &&
+        !keepRuntimeProfile
+      )
         markPending()
       throw error
     } finally {
@@ -824,7 +901,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     }
   }
 
-  eventBus.on('profileChange', ({ id, metadataOnly }) => {
+  eventBus.on('profileChange', ({ id, metadataOnly, deferApply }) => {
     if (!running.value || id !== appSettingsStore.app.kernel.profile) return
     // Generation plugins can use profile metadata in the configuration.
     if (
@@ -839,7 +916,8 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       )
     )
       return
-    needRestart.value = true
+    if (deferApply) markPending()
+    else needRestart.value = true
   })
 
   eventBus.on('nodeGroupChange', ({ id }) => {
@@ -940,7 +1018,6 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     ++processGeneration
     ++refreshRevision
     destroyWebsocket()
-    runtimeProfile = undefined
     await attachCore(pid)
     if (application.state !== 'applied') markPending()
   }
@@ -970,7 +1047,11 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       const revision = sessionRevision
       const generation = processGeneration
       const pid = await findOwnedCore()
-      if (revision !== sessionRevision || generation !== processGeneration || corePid.value === pid)
+      if (
+        revision !== sessionRevision ||
+        generation !== processGeneration ||
+        (corePid.value === pid && !controllerError.value)
+      )
         return
       if (pid <= 0) {
         if (running.value) await onCoreStopped()
@@ -979,7 +1060,6 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       ++processGeneration
       ++refreshRevision
       destroyWebsocket()
-      runtimeProfile = undefined
       await attachCore(pid, true)
     },
     detachCore,
@@ -995,9 +1075,11 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     restarting,
     needRestart,
     coreStateLoading,
+    controllerError,
     config,
     proxies,
     getNodePreferenceKey,
+    hasNodeCatalog: computed(() => !!nodeCatalog.value),
     nodeDetours,
     refreshConfig,
     updateConfig,

@@ -302,7 +302,7 @@ it('only the client granted the occurrence executes a scheduled tick', async () 
     await store.setupScheduledTasks()
     await other.setupScheduledTasks()
     expect(mocks.cron.mock.results).toHaveLength(2)
-    mocks.claim.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    mocks.claim.mockResolvedValueOnce({ ...task, name: 'Latest task' }).mockResolvedValueOnce(null)
     for (const cron of mocks.cron.mock.results) cron.value.callback()
     await flushPromises()
     expect(mocks.claim.mock.calls).toEqual([
@@ -311,6 +311,7 @@ it('only the client granted the occurrence executes a scheduled tick', async () 
     ])
     expect(mocks.subscriptions.updateSubscribe).toHaveBeenCalledOnce()
     expect(mocks.record).toHaveBeenCalledOnce()
+    expect(mocks.record).toHaveBeenCalledWith(expect.objectContaining({ name: 'Latest task' }))
   } finally {
     other.$dispose()
   }

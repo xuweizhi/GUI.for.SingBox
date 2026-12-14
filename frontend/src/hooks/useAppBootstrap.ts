@@ -34,6 +34,7 @@ export const useAppBootstrap = () => {
     initialized.value = false
     loading.value = false
     recovery.value = false
+    appSettings.stopSession?.()
     subscribesStore.stopSession()
     scheduledTasksStore.stopSession()
     kernelApiStore.detachCore()

@@ -193,6 +193,7 @@ export const useNetworkCheck = (deps: NetworkCheckDeps) => {
     if (!running.value) return
     runToken += 1
     running.value = false
+    groups.value = []
     deps.onCancel?.()
   }
 
@@ -203,9 +204,9 @@ export const useNetworkCheck = (deps: NetworkCheckDeps) => {
 
   const run = async (raw = input.value) => {
     if (running.value) return
+    groups.value = []
     const target = parseNetworkCheckTarget(raw)
     input.value = raw
-    groups.value = []
     running.value = true
     const myToken = ++runToken
     const isCancelled = () => myToken !== runToken

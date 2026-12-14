@@ -210,7 +210,7 @@ watch(
   cursor: pointer;
 
   &:focus-visible {
-    outline: 2px solid var(--focus-ring);
+    outline: 2px solid var(--focus-ring, var(--accent-text));
     outline-offset: 2px;
   }
 }

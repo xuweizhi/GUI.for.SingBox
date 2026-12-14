@@ -18,9 +18,10 @@ import {
   message,
   type NodeGroupOutletBehavior,
 } from '@/utils'
+import { outboundReferences, renameNativeDetours, nativeOutbounds } from '@/utils/profileReferences'
 
 const model = defineModel<App.Profile['outbounds']>({ required: true })
-const props = defineProps<{ native?: App.Profile['native'] }>()
+const props = defineProps<{ profile: App.Profile }>()
 
 let updateGroupId = 0
 const showEditModal = ref(false)
@@ -140,9 +141,10 @@ const proxyGroup = computed(() => [
   {
     id: 'Native',
     name: 'kernel.outbounds.nativeNodes',
-    proxies: [...(props.native?.outbounds || []), ...(props.native?.endpoints || [])].map(
-      (entry) => ({ id: entry.tag, tag: entry.tag, type: entry.type }),
-    ),
+    proxies: [
+      ...(props.profile.native?.outbounds || []),
+      ...(props.profile.native?.endpoints || []),
+    ].map((entry) => ({ id: entry.tag, tag: entry.tag, type: entry.type })),
   },
   {
     id: 'Subscription',
@@ -229,9 +231,11 @@ defineExpose({ handleAdd, editById })
 
 const handleDeleteGroup = (index: number) => {
   const id = model.value[index]!.id
-  const dependent = model.value.find((outbound) => outbound.pre_proxy === id)
-  if (dependent) {
-    message.error(t('kernel.outbounds.preProxyInUse', [dependent.tag]))
+  const refs = outboundReferences(props.profile).filter((ref) => ref.id === id)
+  if (refs.length) {
+    message.error(
+      t('profileSimple.inUse', [model.value[index]!.tag, refs.map((r) => r.path).join(', ')]),
+    )
     return
   }
   model.value.splice(index, 1)
@@ -266,7 +270,10 @@ const handleAddEnd = () => {
     message.warn('workspace.required')
     return false
   }
-  if (model.value.some((outbound) => outbound.id !== id && outbound.tag.trim() === tag)) {
+  if (
+    model.value.some((outbound) => outbound.id !== id && outbound.tag.trim() === tag) ||
+    nativeOutbounds(props.profile.native).some((outbound) => outbound.tag === tag)
+  ) {
     message.error(t('common.duplicateKey'))
     return false
   }
@@ -393,6 +400,7 @@ const handleAddEnd = () => {
     return
   }
   // Update
+  renameNativeDetours(props.profile, model.value[updateGroupId]!.tag, tag)
   model.value[updateGroupId] = fields.value
   model.value
     .filter((outbound) => [Outbound.Selector, Outbound.Urltest].includes(outbound.type as any))

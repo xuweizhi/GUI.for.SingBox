@@ -6,12 +6,14 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -218,6 +220,7 @@ type scheduledTaskWorkerLogRecord struct {
 
 type scheduledTaskWorkerInfo struct {
 	Available      bool     `json:"available"`
+	NodeReady      bool     `json:"nodeReady"`
 	NodePath       string   `json:"nodePath"`
 	SupportedTypes []string `json:"supportedTypes"`
 	ManagedTaskIDs []string `json:"managedTaskIds"`
@@ -245,6 +248,7 @@ type scheduledTaskWorkerPluginUpdate struct {
 type scheduledTaskWorkerSupervisor struct {
 	app *App
 
+	taskMu          sync.Mutex // serialize tasks and their script side effects independently of config writes
 	startMu         sync.Mutex
 	reloadMu        sync.Mutex
 	writeMu         sync.Mutex
@@ -401,25 +405,30 @@ func (a *App) RunScheduledTaskWorker(id string) FlagResult {
 // Only one connected browser may execute a given scheduled occurrence. Manual
 // runs bypass this claim. A late callback cannot replay an older occurrence.
 func (w *scheduledTaskWorkerSupervisor) claimLocalTask(id, spec string, occurrence int64) (bool, error) {
+	task, err := w.claimLocalTaskSnapshot(id, spec, occurrence)
+	return task != nil, err
+}
+
+func (w *scheduledTaskWorkerSupervisor) claimLocalTaskSnapshot(id, spec string, occurrence int64) (*scheduledTaskConfig, error) {
 	w.reloadMu.Lock()
 	defer w.reloadMu.Unlock()
 	tasks, err := loadScheduledTasks()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	active := slices.ContainsFunc(tasks, func(task scheduledTaskConfig) bool {
+	index := slices.IndexFunc(tasks, func(task scheduledTaskConfig) bool {
 		return task.ID == id && task.Cron == spec && !task.Disabled
 	})
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !active || slices.Contains(w.managedTaskIDs, id) || occurrence <= w.localTaskClaims[id] {
-		return false, nil
+	if index < 0 || slices.Contains(w.managedTaskIDs, id) || occurrence <= w.localTaskClaims[id] {
+		return nil, nil
 	}
 	if w.localTaskClaims == nil {
 		w.localTaskClaims = make(map[string]int64)
 	}
 	w.localTaskClaims[id] = occurrence
-	return true, nil
+	return &tasks[index], nil
 }
 
 func (w *scheduledTaskWorkerSupervisor) info() scheduledTaskWorkerInfo {
@@ -428,7 +437,8 @@ func (w *scheduledTaskWorkerSupervisor) info() scheduledTaskWorkerInfo {
 
 	supportedTypes := w.supportedTypesSliceLocked()
 	return scheduledTaskWorkerInfo{
-		Available:      len(supportedTypes) > 0,
+		Available:      w.scheduler != nil,
+		NodeReady:      w.available && w.cmd != nil,
 		NodePath:       w.nodePath,
 		SupportedTypes: supportedTypes,
 		ManagedTaskIDs: append([]string{}, w.managedTaskIDs...),
@@ -479,25 +489,18 @@ func loadScheduledTaskWorkerLogs() ([]scheduledTaskWorkerLogRecord, error) {
 
 	logs := make([]scheduledTaskWorkerLogRecord, 0)
 	for _, file := range files {
-		data, err := os.ReadFile(file)
-		if err != nil {
+		err := readLastLogLines(file, func(line []byte) bool {
+			var record scheduledTaskWorkerLogRecord
+			if len(line) != 0 && json.Unmarshal(line, &record) == nil {
+				logs = append(logs, record)
+			}
+			return len(logs) < scheduledTaskWorkerLogsMaxLen
+		})
+		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
-		lines := strings.Split(string(data), "\n")
-		for i := len(lines) - 1; i >= 0; i-- {
-			line := strings.TrimSpace(lines[i])
-			if line == "" {
-				continue
-			}
-			var record scheduledTaskWorkerLogRecord
-			if err := json.Unmarshal([]byte(line), &record); err != nil {
-				log.Printf("Invalid scheduled task log record in %s: %v", file, err)
-				continue
-			}
-			logs = append(logs, record)
-			if len(logs) >= scheduledTaskWorkerLogsMaxLen {
-				return logs, nil
-			}
+		if len(logs) >= scheduledTaskWorkerLogsMaxLen {
+			break
 		}
 	}
 
@@ -746,10 +749,10 @@ func (w *scheduledTaskWorkerSupervisor) reloadTasks(tasks []scheduledTaskConfig)
 			continue
 		}
 
-		taskCopy := task
+		id, original := task.ID, task.Cron
 		_, err = scheduler.AddFunc(spec, func() {
-			if _, runErr := w.executeTask(taskCopy); runErr != nil {
-				log.Printf("Scheduled task [%s] failed: %v", taskCopy.Name, runErr)
+			if err := w.executeScheduledTask(scheduler, id, original); err != nil {
+				log.Printf("Scheduled task [%s] failed: %v", id, err)
 			}
 		})
 		if err != nil {
@@ -783,9 +786,33 @@ func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([
 	if _, err := os.Stat(resolvePath(upgradeJournal)); !os.IsNotExist(err) {
 		return nil, errors.New("pending upgrade")
 	}
+	w.taskMu.Lock()
+	defer w.taskMu.Unlock()
+	if task.Cron != "" {
+		// A timer can be queued behind a long refresh while another page
+		// edits, disables or removes the job. Run only the saved definition.
+		current, err := loadScheduledTasks()
+		if err != nil {
+			return nil, err
+		}
+		index := slices.IndexFunc(current, func(item scheduledTaskConfig) bool {
+			return item.ID == task.ID && item.Cron == task.Cron && !item.Disabled
+		})
+		if index < 0 {
+			return nil, errors.New("scheduled task changed")
+		}
+		task = current[index]
+		if !w.supportsType(task.Type) {
+			return nil, errors.New("task is not handled by the backend")
+		}
+		if err := w.validateBackendTaskSupport(task); err != nil {
+			return nil, err
+		}
+	}
 	startTime := time.Now().UnixMilli()
 	var op *operationEntry
-	if w.app != nil && (task.Type == "update::subscription" || task.Type == "update::all::subscription" || task.Type == "update::all::subscription::sync-outbound-refs") {
+	subscription := task.Type == "update::subscription" || task.Type == "update::all::subscription" || task.Type == "update::all::subscription::sync-outbound-refs"
+	if w.app != nil && subscription {
 		ops := w.app.operations()
 		op, _, _ = ops.begin(nil, "scheduledSubscription", "", nil, false)
 		ops.progress(op, "updating", nil, 0, 0)
@@ -793,13 +820,24 @@ func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([
 	var batch *subscriptionBatch
 	result := func() []scheduledTaskWorkerResultItem {
 		dataMutationMu.Lock()
-		defer dataMutationMu.Unlock()
-		batch = w.beginSubscriptionBatch(task)
-		result := w.mutateTask(task, startTime)
-		if batch != nil && batch.before != nil {
-			batch.after = w.generationSnapshot()
+		if err := updateScheduledTaskLastTime(task.ID, startTime); err != nil {
+			log.Printf("Failed to persist scheduled task lastTime [%s]: %v", task.Name, err)
 		}
-		return result
+		if _, native := goScheduledTaskTypes[task.Type]; !native {
+			defer dataMutationMu.Unlock()
+			return w.mutateTask(task)
+		}
+		dataMutationMu.Unlock()
+		if !subscription {
+			return w.mutateTask(task)
+		}
+		var err error
+		var items []scheduledTaskWorkerResultItem
+		items, batch, err = w.refreshSubscriptions(task, nil)
+		if err != nil {
+			return []scheduledTaskWorkerResultItem{{OK: false, Result: err.Error()}}
+		}
+		return items
 	}()
 	// Network and conversion errors can include a provider URL or raw payload.
 	// Keep the existing status format without persisting that text in task logs.
@@ -841,12 +879,7 @@ func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([
 	}
 	return items, err
 }
-func (w *scheduledTaskWorkerSupervisor) mutateTask(task scheduledTaskConfig, startTime int64) []scheduledTaskWorkerResultItem {
-
-	if err := updateScheduledTaskLastTime(task.ID, startTime); err != nil {
-		log.Printf("Failed to persist scheduled task lastTime [%s]: %v", task.Name, err)
-	}
-
+func (w *scheduledTaskWorkerSupervisor) mutateTask(task scheduledTaskConfig) []scheduledTaskWorkerResultItem {
 	var result []scheduledTaskWorkerResultItem
 	if _, ok := goScheduledTaskTypes[task.Type]; ok {
 		var err error
@@ -1169,18 +1202,6 @@ func findNodeBinary() (string, error) {
 	return "", errors.New("node runtime not found in PATH")
 }
 
-func normalizeScheduledTaskSpec(spec string) (string, error) {
-	fields := strings.Fields(spec)
-	switch len(fields) {
-	case 5:
-		return "0 " + strings.Join(fields, " "), nil
-	case 6:
-		return strings.Join(fields, " "), nil
-	default:
-		return "", fmt.Errorf("unsupported cron field count: %d", len(fields))
-	}
-}
-
 func loadScheduledTasksUnlocked() ([]scheduledTaskConfig, error) {
 	content, err := os.ReadFile(resolvePath(scheduledTasksFilePath))
 	if err != nil {
@@ -1236,6 +1257,9 @@ func updateScheduledTaskLastTime(id string, lastTime int64) error {
 	updated := false
 	for index := range tasks {
 		if tasks[index].ID == id {
+			if tasks[index].LastTime >= lastTime {
+				return nil
+			}
 			tasks[index].LastTime = lastTime
 			updated = true
 			break
@@ -1555,6 +1579,9 @@ func (w *scheduledTaskWorkerSupervisor) validateSubscriptionTaskSupport(task sch
 
 	targets := collectTargetSubscriptions(task, subscribes)
 	for _, subscribe := range targets {
+		if subscribe.Disabled || subscribe.Type == "File" || subscribe.Type == "Manual" {
+			continue
+		}
 		mode := resolveSubscriptionProxyMode(subscribe, settings)
 		if mode == "kernel" {
 			return fmt.Errorf(
@@ -1646,12 +1673,9 @@ func (w *scheduledTaskWorkerSupervisor) runGoTask(
 	task scheduledTaskConfig,
 ) ([]scheduledTaskWorkerResultItem, error) {
 	switch task.Type {
-	case "update::subscription":
-		return w.runSubscriptionTask(task.Subscriptions), nil
-	case "update::all::subscription":
-		return w.runAllSubscriptionsTask()
-	case "update::all::subscription::sync-outbound-refs":
-		return w.runAllSubscriptionsAndSyncOutboundRefsTask()
+	case "update::subscription", "update::all::subscription", "update::all::subscription::sync-outbound-refs":
+		items, _, err := w.refreshSubscriptions(task, nil)
+		return items, err
 	case "update::plugin":
 		return w.runPluginTask(task.Plugins), nil
 	case "update::all::plugin":
@@ -1678,100 +1702,6 @@ func (w *scheduledTaskWorkerSupervisor) runRulesetTask(
 		output = append(output, scheduledTaskWorkerResultItem{OK: true, Result: message})
 	}
 	return output
-}
-
-func (w *scheduledTaskWorkerSupervisor) runSubscriptionTask(
-	ids []string,
-) []scheduledTaskWorkerResultItem {
-	output := make([]scheduledTaskWorkerResultItem, 0, len(ids))
-	settings, err := loadBackendNetworkSettings()
-	if err != nil {
-		return []scheduledTaskWorkerResultItem{{OK: false, Result: err.Error()}}
-	}
-	for _, id := range ids {
-		message, updateErr := w.updateSubscriptionByID(id, settings)
-		if updateErr != nil {
-			output = append(output, scheduledTaskWorkerResultItem{OK: false, Result: updateErr.Error()})
-			continue
-		}
-		output = append(output, scheduledTaskWorkerResultItem{OK: true, Result: message})
-	}
-	if saved, err := loadSubscriptions(); err == nil {
-		summaries := make(map[string]*subscriptionCounts, len(saved))
-		for _, sub := range saved {
-			summaries[sub.ID] = sub.LastDiff.counts()
-		}
-		for index, id := range ids {
-			if output[index].OK {
-				output[index].Changes = summaries[id]
-			}
-		}
-	}
-	return output
-}
-
-func (w *scheduledTaskWorkerSupervisor) runAllSubscriptionsTask() ([]scheduledTaskWorkerResultItem, error) {
-	subscribes, err := loadSubscriptions()
-	if err != nil {
-		return nil, err
-	}
-	settings, err := loadBackendNetworkSettings()
-	if err != nil {
-		return nil, err
-	}
-
-	output := make([]scheduledTaskWorkerResultItem, 0, len(subscribes))
-	updates := []preparedSubscriptionUpdate{}
-	for index := range subscribes {
-		subscribe := &subscribes[index]
-		if subscribe.Disabled {
-			continue
-		}
-
-		update, err := w.prepareSubscriptionUpdate(*subscribe, settings)
-		if err != nil {
-			output = append(output, scheduledTaskWorkerResultItem{
-				OK:     false,
-				Result: fmt.Sprintf("Failed to update subscription [%s]. Reason: %v", subscribe.Name, err),
-			})
-			continue
-		}
-
-		*subscribe = update.Subscription
-		updates = append(updates, update)
-		output = append(output, scheduledTaskWorkerResultItem{
-			OK:      true,
-			Result:  fmt.Sprintf("Subscription [%s] updated successfully.", subscribe.Name),
-			Changes: subscribe.LastDiff.counts(),
-		})
-	}
-
-	if len(updates) > 0 {
-		if err := commitSubscriptionUpdates(updates, func() error { return saveSubscriptions(subscribes) }); err != nil {
-			return nil, err
-		}
-	}
-
-	return output, nil
-}
-
-func (w *scheduledTaskWorkerSupervisor) runAllSubscriptionsAndSyncOutboundRefsTask() ([]scheduledTaskWorkerResultItem, error) {
-	output, err := w.runAllSubscriptionsTask()
-	if err != nil {
-		return output, err
-	}
-
-	added, removed, err := syncSubscriptionOutboundRefs()
-	if err != nil {
-		output = append(output, scheduledTaskWorkerResultItem{OK: false, Result: err.Error()})
-		return output, nil
-	}
-
-	output = append(output, scheduledTaskWorkerResultItem{
-		OK:     true,
-		Result: fmt.Sprintf("Subscription outbound refs synced. Added: %d; Removed: %d.", added, removed),
-	})
-	return output, nil
 }
 
 func syncSubscriptionOutboundRefs() (int, int, error) {
@@ -1858,14 +1788,10 @@ func syncSubscriptionOutboundRefs() (int, int, error) {
 
 func (w *scheduledTaskWorkerSupervisor) runPluginTask(ids []string) []scheduledTaskWorkerResultItem {
 	output := make([]scheduledTaskWorkerResultItem, 0, len(ids))
-	settings, err := loadBackendNetworkSettings()
-	if err != nil {
-		return []scheduledTaskWorkerResultItem{{OK: false, Result: err.Error()}}
-	}
 	for _, id := range ids {
-		message, updateErr := w.updatePluginByID(id, settings)
-		if updateErr != nil {
-			output = append(output, scheduledTaskWorkerResultItem{OK: false, Result: updateErr.Error()})
+		message, err := w.updatePluginByID(id)
+		if err != nil {
+			output = append(output, scheduledTaskWorkerResultItem{Result: err.Error()})
 			continue
 		}
 		output = append(output, scheduledTaskWorkerResultItem{OK: true, Result: message})
@@ -1878,64 +1804,30 @@ func (w *scheduledTaskWorkerSupervisor) runAllPluginsTask() ([]scheduledTaskWork
 	if err != nil {
 		return nil, err
 	}
-	settings, err := loadBackendNetworkSettings()
-	if err != nil {
-		return nil, err
-	}
-
-	output := make([]scheduledTaskWorkerResultItem, 0, len(plugins))
-	for index := range plugins {
-		plugin := &plugins[index]
-		if plugin.Disabled {
-			continue
+	ids := make([]string, 0, len(plugins))
+	for _, plugin := range plugins {
+		if !plugin.Disabled {
+			ids = append(ids, plugin.ID)
 		}
-		if err := w.doUpdatePlugin(plugin, &plugins, settings); err != nil {
-			output = append(output, scheduledTaskWorkerResultItem{
-				OK:     false,
-				Result: fmt.Sprintf("Failed to update plugin [%s]. Reason: %v", plugin.Name, err),
-			})
-			continue
-		}
-		output = append(output, scheduledTaskWorkerResultItem{
-			OK:     true,
-			Result: fmt.Sprintf("Plugin [%s] updated successfully.", plugin.Name),
-		})
 	}
-
-	return output, nil
+	return w.runPluginTask(ids), nil
 }
 
-func (w *scheduledTaskWorkerSupervisor) updatePluginByID(
-	id string,
-	settings backendNetworkSettings,
-) (string, error) {
-	plugins, err := loadPlugins()
+func (w *scheduledTaskWorkerSupervisor) updatePluginByID(id string) (string, error) {
+	var plugins []pluginConfig
+	plan, err := snapshotTaskResource(pluginsFilePath, id, &plugins)
 	if err != nil {
 		return "", err
 	}
-
-	for index := range plugins {
-		plugin := &plugins[index]
-		if plugin.ID != id {
-			continue
-		}
-		if plugin.Disabled {
-			return "", fmt.Errorf("%s is Disabled", plugin.Name)
-		}
-		if err := w.doUpdatePlugin(plugin, &plugins, settings); err != nil {
-			return "", fmt.Errorf("Failed to update plugin [%s]. Reason: %v", plugin.Name, err)
-		}
-		return fmt.Sprintf("Plugin [%s] updated successfully.", plugin.Name), nil
+	name := plugins[plan.index].Name
+	if err := w.doUpdatePlugin(plan, plugins); err != nil {
+		return "", fmt.Errorf("Failed to update plugin [%s]. Reason: %w", name, err)
 	}
-
-	return "", fmt.Errorf("%s Not Found", id)
+	return fmt.Sprintf("Plugin [%s] updated successfully.", name), nil
 }
 
-func (w *scheduledTaskWorkerSupervisor) doUpdatePlugin(
-	plugin *pluginConfig,
-	plugins *[]pluginConfig,
-	settings backendNetworkSettings,
-) error {
+func (w *scheduledTaskWorkerSupervisor) doUpdatePlugin(plan *taskResource, plugins []pluginConfig) error {
+	plugin := &plugins[plan.index]
 	nextPlugin := *plugin
 	majorChange := false
 
@@ -1975,7 +1867,7 @@ func (w *scheduledTaskWorkerSupervisor) doUpdatePlugin(
 		}
 		code = string(content)
 	case "Http":
-		proxy, err := w.resolveGlobalRequestProxy(settings)
+		proxy, err := w.resolveGlobalRequestProxy(plan.settings)
 		if err != nil {
 			return err
 		}
@@ -1983,69 +1875,44 @@ func (w *scheduledTaskWorkerSupervisor) doUpdatePlugin(
 			Proxy: proxy, Redirect: true,
 			Timeout: 15,
 		})
-		if !result.Flag {
-			return errors.New(result.Body)
+		if !result.Flag || result.Status != 200 {
+			return fmt.Errorf("plugin download failed (status %d)", result.Status)
 		}
-		if result.Status != 200 {
-			return fmt.Errorf("Failed to fetch plugin code from %s. Status: %d", nextPlugin.URL, result.Status)
+		if strings.TrimSpace(result.Body) == "" {
+			return errors.New("empty plugin response")
 		}
 		code = result.Body
 	default:
 		return fmt.Errorf("unsupported plugin type: %s", nextPlugin.Type)
 	}
 
-	files := []fileUpdate{}
-	if nextPlugin.Type != "File" {
-		files = append(files, fileUpdate{resolvePath(nextPlugin.Path), []byte(code)})
-	}
-	if majorChange {
-		settingsFile, err := reconciledPluginUserSettings(plugin.ID, nextPlugin.Configuration)
-		if err != nil {
-			return err
+	return plan.commit(nextPlugin.Type == "Http", func() error {
+		var files []fileUpdate
+		if nextPlugin.Type == "Http" {
+			path := resolvePath(nextPlugin.Path)
+			files = append(files, fileUpdate{path, []byte(code)})
+			revision := plan.revisions[path]
+			if revision == "missing" || plugin.Extra["managedDigest"] == revision {
+				if nextPlugin.Extra == nil {
+					nextPlugin.Extra = make(map[string]any)
+				}
+				nextPlugin.Extra["managedDigest"] = digestBytes([]byte(code))
+			} else {
+				delete(nextPlugin.Extra, "managedDigest")
+			}
 		}
-		if settingsFile != nil {
-			files = append(files, *settingsFile)
+		if majorChange {
+			settingsFile, err := reconciledPluginUserSettings(plugin.ID, nextPlugin.Configuration)
+			if err != nil {
+				return err
+			}
+			if settingsFile != nil {
+				files = append(files, *settingsFile)
+			}
 		}
-	}
-	next := append([]pluginConfig(nil), (*plugins)...)
-	replacePluginInSlice(&next, plugin.ID, nextPlugin)
-	if err := commitFileUpdates(files, func() error { return savePlugins(next) }); err != nil {
-		return err
-	}
-	*plugin = nextPlugin
-
-	return nil
-}
-
-func (w *scheduledTaskWorkerSupervisor) updateSubscriptionByID(
-	id string,
-	settings backendNetworkSettings,
-) (string, error) {
-	subscribes, err := loadSubscriptions()
-	if err != nil {
-		return "", err
-	}
-
-	for index := range subscribes {
-		subscribe := &subscribes[index]
-		if subscribe.ID != id {
-			continue
-		}
-		if subscribe.Disabled {
-			return "", fmt.Errorf("%s Disabled", subscribe.Name)
-		}
-		update, err := w.prepareSubscriptionUpdate(*subscribe, settings)
-		if err != nil {
-			return "", fmt.Errorf("Failed to update subscription [%s]. Reason: %v", subscribe.Name, err)
-		}
-		*subscribe = update.Subscription
-		if err := commitSubscriptionUpdates([]preparedSubscriptionUpdate{update}, func() error { return saveSubscriptions(subscribes) }); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Subscription [%s] updated successfully.", subscribe.Name), nil
-	}
-
-	return "", fmt.Errorf("%s Not Found", id)
+		plugins[plan.index] = nextPlugin
+		return commitFileUpdates(files, func() error { return savePlugins(plugins) })
+	})
 }
 
 func (w *scheduledTaskWorkerSupervisor) applySubscriptionPluginsWithWorker(
@@ -2167,10 +2034,11 @@ func (w *scheduledTaskWorkerSupervisor) loadSubscriptionBody(
 			headers,
 			"",
 			RequestOptions{
-				Redirect: true,
-				Proxy:    proxy,
-				Insecure: subscribe.InSecure,
-				Timeout:  subscribe.RequestTimeout,
+				Redirect:         true,
+				Proxy:            proxy,
+				Insecure:         subscribe.InSecure,
+				MaxResponseBytes: scheduledTaskWorkerMaxResponse,
+				Timeout:          subscribe.RequestTimeout,
 			},
 		)
 		if !result.Flag {
@@ -2483,15 +2351,6 @@ func pluginMajorVersion(version string) string {
 	return parts[0]
 }
 
-func replacePluginInSlice(plugins *[]pluginConfig, id string, next pluginConfig) {
-	for index := range *plugins {
-		if (*plugins)[index].ID == id {
-			(*plugins)[index] = next
-			return
-		}
-	}
-}
-
 func reconciledPluginUserSettings(
 	pluginID string,
 	nextConfig []pluginConfigurationConfig,
@@ -2568,117 +2427,103 @@ func (w *scheduledTaskWorkerSupervisor) runAllRulesetsTask() ([]scheduledTaskWor
 	if err != nil {
 		return nil, err
 	}
-
-	output := make([]scheduledTaskWorkerResultItem, 0, len(rulesets))
-	needSave := false
-	for index := range rulesets {
-		ruleset := &rulesets[index]
-		if ruleset.Disabled {
-			continue
-		}
-
-		if err := w.doUpdateRuleset(ruleset); err != nil {
-			output = append(output, scheduledTaskWorkerResultItem{
-				OK:     false,
-				Result: fmt.Sprintf("Failed to update rule-set [%s]. Reason: %v", ruleset.Name, err),
-			})
-			continue
-		}
-
-		needSave = true
-		output = append(output, scheduledTaskWorkerResultItem{
-			OK:     true,
-			Result: fmt.Sprintf("Rule-Set [%s] updated successfully.", ruleset.Name),
-		})
-	}
-
-	if needSave {
-		if err := saveRulesets(rulesets); err != nil {
-			return nil, err
+	ids := make([]string, 0, len(rulesets))
+	for _, rule := range rulesets {
+		if !rule.Disabled {
+			ids = append(ids, rule.ID)
 		}
 	}
-
-	return output, nil
+	return w.runRulesetTask(ids), nil
 }
 
 func (w *scheduledTaskWorkerSupervisor) updateRulesetByID(id string) (string, error) {
-	rulesets, err := loadRulesets()
+	var rulesets []rulesetConfig
+	plan, err := snapshotTaskResource(rulesetsFilePath, id, &rulesets)
 	if err != nil {
 		return "", err
 	}
-
-	for index := range rulesets {
-		ruleset := &rulesets[index]
-		if ruleset.ID != id {
-			continue
-		}
-		if ruleset.Disabled {
-			return "", fmt.Errorf("%s Disabled", ruleset.Name)
-		}
-		if err := w.doUpdateRuleset(ruleset); err != nil {
-			return "", fmt.Errorf("Failed to update rule-set [%s]. Reason: %v", ruleset.Name, err)
-		}
-		if err := saveRulesets(rulesets); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Ruleset [%s] updated successfully.", ruleset.Name), nil
+	rule := &rulesets[plan.index]
+	if err := w.doUpdateRuleset(plan, rulesets); err != nil {
+		return "", fmt.Errorf("Failed to update rule-set [%s]. Reason: %w", rule.Name, err)
 	}
-
-	return "", fmt.Errorf("%s Not Found", id)
+	return fmt.Sprintf("Rule-Set [%s] updated successfully.", rule.Name), nil
 }
 
-func (w *scheduledTaskWorkerSupervisor) doUpdateRuleset(ruleset *rulesetConfig) error {
+func (w *scheduledTaskWorkerSupervisor) doUpdateRuleset(plan *taskResource, rulesets []rulesetConfig) error {
+	ruleset := &rulesets[plan.index]
 	options := RequestOptions{Redirect: true}
 	if ruleset.Type == "Http" {
-		settings, err := loadBackendNetworkSettings()
+		proxy, err := w.resolveGlobalRequestProxy(plan.settings)
 		if err != nil {
 			return err
 		}
-		options.Proxy, err = w.resolveGlobalRequestProxy(settings)
-		if err != nil {
-			return err
-		}
+		options.Proxy = proxy
 	}
-	if ruleset.Format == "source" {
+
+	dest := resolvePath(ruleset.Path)
+	stage := dest + ".update-" + rand.Text()
+	defer os.Remove(stage)
+	write := false
+	switch ruleset.Format {
+	case "source":
 		body, changed, err := w.loadSourceRulesetBody(ruleset, options)
 		if err != nil {
 			return err
 		}
-		if !isValidRulesetJSON(body) {
-			return errors.New("Not a valid ruleset data")
-		}
-
 		count, prettyBody, err := normalizeSourceRulesetBody(body)
 		if err != nil {
 			return err
 		}
-
 		ruleset.Count = count
 		if changed {
-			if err := os.MkdirAll(filepath.Dir(resolvePath(ruleset.Path)), 0o700); err != nil {
+			if err := atomicWriteFile(stage, []byte(prettyBody), 0o600); err != nil {
 				return err
 			}
-			if err := atomicWriteFile(resolvePath(ruleset.Path), []byte(prettyBody), 0o600); err != nil {
-				return err
-			}
+			write = true
 		}
-	}
-
-	if ruleset.Format == "binary" {
-		if ruleset.Type == "File" && ruleset.URL != ruleset.Path {
-			if result := w.app.CopyFile(ruleset.URL, ruleset.Path); !result.Flag {
-				return errors.New(result.Data)
+	case "binary":
+		switch ruleset.Type {
+		case "File":
+			if resourcePathKey(ruleset.URL) != resourcePathKey(dest) {
+				if result := w.app.CopyFile(ruleset.URL, stage); !result.Flag {
+					return errors.New(result.Data)
+				}
+				write = true
 			}
-		} else if ruleset.Type == "Http" {
-			result := w.app.Download("GET", ruleset.URL, ruleset.Path, map[string]string{}, "", options)
+		case "Http":
+			result := w.app.Download("GET", ruleset.URL, stage, map[string]string{}, "", options)
 			if !result.Flag {
-				return errors.New(result.Body)
+				return fmt.Errorf("binary rule-set download failed (status %d)", result.Status)
 			}
+			write = true
+		default:
+			return errors.New("unsupported binary rule-set source")
 		}
+		path := dest
+		if write {
+			path = stage
+		}
+		if result := w.app.ReadFile(path, IOOptions{Mode: Binary, Range: "0-0"}); !result.Flag {
+			return errors.New(result.Data)
+		}
+	default:
+		return errors.New("unsupported rule-set format")
 	}
 
 	ruleset.UpdateTime = time.Now().UnixMilli()
-	return nil
+	return plan.commit(write, func() error {
+		if !write {
+			return saveRulesets(rulesets)
+		}
+		data, err := yaml.Marshal(rulesets)
+		if err != nil {
+			return err
+		}
+		// Keep the old binary intact until the final same-directory rename.
+		return commitFileUpdates([]fileUpdate{{resolvePath(rulesetsFilePath), data}}, func() error {
+			return os.Rename(stage, dest)
+		})
+	})
 }
 
 func (w *scheduledTaskWorkerSupervisor) loadSourceRulesetBody(
@@ -2687,11 +2532,11 @@ func (w *scheduledTaskWorkerSupervisor) loadSourceRulesetBody(
 	switch ruleset.Type {
 	case "File":
 		content, readErr := os.ReadFile(resolvePath(ruleset.URL))
-		return string(content), ruleset.URL != ruleset.Path, readErr
+		return string(content), resourcePathKey(ruleset.URL) != resourcePathKey(ruleset.Path), readErr
 	case "Http":
 		result := w.app.Requests("GET", ruleset.URL, map[string]string{}, "", options)
 		if !result.Flag {
-			return "", false, errors.New(result.Body)
+			return "", false, fmt.Errorf("rule-set download failed (status %d)", result.Status)
 		}
 		return result.Body, true, nil
 	case "Manual":
@@ -2708,21 +2553,16 @@ func (w *scheduledTaskWorkerSupervisor) loadSourceRulesetBody(
 	}
 }
 
-func isValidRulesetJSON(content string) bool {
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(content), &payload); err != nil {
-		return false
-	}
-	_, ok := payload["rules"]
-	return ok
-}
-
 func normalizeSourceRulesetBody(content string) (count int, pretty string, err error) {
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(content), &payload); err != nil {
 		return 0, "", err
 	}
 
+	version, ok := payload["version"].(float64)
+	if !ok || version < 1 || math.Trunc(version) != version {
+		return 0, "", errors.New("rule-set version must be a positive integer")
+	}
 	rules, ok := payload["rules"].([]any)
 	if !ok {
 		return 0, "", errors.New("rules must be an array")
@@ -2731,8 +2571,7 @@ func normalizeSourceRulesetBody(content string) (count int, pretty string, err e
 	for _, rule := range rules {
 		mapping, ok := rule.(map[string]any)
 		if !ok {
-			count++
-			continue
+			return 0, "", errors.New("rule-set rules must be objects")
 		}
 		for _, value := range mapping {
 			if list, ok := value.([]any); ok {

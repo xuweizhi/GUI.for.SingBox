@@ -15,13 +15,20 @@ vi.mock('@/bridge', () => ({
     if (!mocks.files.has(path)) throw new Error('missing')
     return mocks.files.get(path)!
   }),
-  WriteFile: vi.fn(async (path: string, content: string) => {
-    if (mocks.failPath === path) {
-      mocks.failPath = ''
-      throw new Error('disk full')
-    }
-    mocks.files.set(path, content)
-  }),
+  WriteFile: vi.fn(
+    async (
+      path: string,
+      content: string,
+      opts?: { Related?: { path: string; content: string }[] },
+    ) => {
+      if (mocks.failPath === path || opts?.Related?.some((file) => file.path === mocks.failPath)) {
+        mocks.failPath = ''
+        throw new Error('disk full')
+      }
+      mocks.files.set(path, content)
+      for (const file of opts?.Related ?? []) mocks.files.set(file.path, file.content)
+    },
+  ),
   RemoveFile: vi.fn(async (path: string) => mocks.files.delete(path)),
 }))
 vi.mock('@/stores', () => ({ useAppSettingsStore: () => ({ app: mocks.app }) }))
@@ -191,15 +198,7 @@ it('keeps local metadata on disk-save failure and refreshes a later backend upda
   expect(store.getPluginCodefromCache('plugin-example')).toBe(newCode)
 })
 
-it('shares pending module initialization and releases its URL across concurrent calls', async () => {
-  const { PluginTriggerEvent } = await import('@/enums/app')
-  const { ReadFile } = await import('@/bridge')
-  const plugin = { ...makePlugin(), id: 'concurrent-plugin', disabled: false }
-  mocks.files.set(plugin.path, `export default async (metadata) => {
-    await Promise.resolve()
-    globalThis.pluginInitCount++
-    return { onTask: () => metadata.name }
-  }`)
+function stubPluginImports() {
   const revoke = vi.fn()
   const urlClass = class extends URL {
     static override createObjectURL(blob: Blob) {
@@ -208,7 +207,31 @@ it('shares pending module initialization and releases its URL across concurrent 
     static override revokeObjectURL = revoke
   }
   vi.stubGlobal('URL', urlClass)
-  vi.stubGlobal('Blob', class { constructor(private parts: string[]) {} toString() { return this.parts.join('') } })
+  vi.stubGlobal(
+    'Blob',
+    class {
+      constructor(private parts: string[]) {}
+      toString() {
+        return this.parts.join('')
+      }
+    },
+  )
+  return revoke
+}
+
+it('shares pending module initialization and releases its URL across concurrent calls', async () => {
+  const { PluginTriggerEvent } = await import('@/enums/app')
+  const { ReadFile } = await import('@/bridge')
+  const plugin = { ...makePlugin(), id: 'concurrent-plugin', disabled: false }
+  mocks.files.set(
+    plugin.path,
+    `export default async (metadata) => {
+    await Promise.resolve()
+    globalThis.pluginInitCount++
+    return { onTask: () => metadata.name }
+  }`,
+  )
+  const revoke = stubPluginImports()
   vi.stubGlobal('pluginInitCount', 0)
   try {
     const store = usePluginsStore()
@@ -230,6 +253,87 @@ it('never caches a missing file as an editable empty plugin', async () => {
   const store = usePluginsStore()
   store.plugins.push(plugin)
   mocks.files.delete(plugin.path)
-  await expect(store.manualTrigger(plugin.id, PluginTriggerEvent.OnTask)).rejects.toContain('missing')
+  await expect(store.manualTrigger(plugin.id, PluginTriggerEvent.OnTask)).rejects.toContain(
+    'missing',
+  )
   expect(store.getPluginCodefromCache(plugin.id)).toBeUndefined()
+})
+
+it('rejects an empty HTTP response without erasing a working plugin', async () => {
+  const plugin = makePlugin()
+  const store = usePluginsStore()
+  store.plugins.push(plugin)
+  store.pluginHub.push({ ...plugin, version: 'v1.1' })
+  mocks.http.mockResolvedValue({ status: 200, body: '  \n' })
+  await expect(store.updatePlugin(plugin.id)).rejects.toThrow('Empty plugin response')
+  expect(mocks.files.get(plugin.path)).toBe(oldCode)
+  expect(store.plugins[0]?.version).toBe('v1.0.0')
+})
+
+it('disposes a failed install, leaves no hooks registered and allows retry', async () => {
+  const { PluginTrigger } = await import('@/enums/app')
+  const plugin = {
+    ...makePlugin(),
+    id: 'custom',
+    disabled: false,
+    type: 'File' as const,
+    triggers: [PluginTrigger.OnGenerate],
+  }
+  const bad = `function onInstall(){throw Error("cannot install")}
+function onDispose(){globalThis.disposals++}
+function onGenerate(config){return {...config, touched:true}}`
+  const store = usePluginsStore()
+  mocks.files.set(PluginsFilePath, '[]')
+  mocks.files.set(plugin.path, bad)
+  stubPluginImports()
+  vi.stubGlobal('disposals', 0)
+  try {
+    await expect(store.addPlugin(plugin)).rejects.toContain('cannot install')
+    expect((globalThis as any).disposals).toBe(1)
+    expect(store.plugins).toHaveLength(0)
+    expect(store.getPluginCodefromCache(plugin.id)).toBeUndefined()
+    expect(mocks.files.get(PluginsFilePath)).toBe('[]')
+    expect(mocks.files.get(plugin.path)).toBe(bad)
+    expect(await store.onGenerateTrigger({}, {} as App.Profile)).toEqual({})
+    mocks.files.set(plugin.path, 'function onGenerate(config){return {...config, fresh:true}}')
+    await store.addPlugin(plugin)
+    expect(await store.onGenerateTrigger({}, {} as App.Profile)).toEqual({ fresh: true })
+    await store.deletePlugin(plugin.id)
+    expect(mocks.files.has(plugin.path)).toBe(true)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('uses the saved plugin order immediately without reinitializing modules', async () => {
+  const { PluginTrigger } = await import('@/enums/app')
+  const plugins = ['one', 'two'].map((id) => ({
+    ...makePlugin(),
+    id,
+    name: id,
+    disabled: false,
+    type: 'File' as const,
+    path: 'data/plugins/' + id + '.js',
+    triggers: [PluginTrigger.OnGenerate],
+  }))
+  mocks.files.set(PluginsFilePath, JSON.stringify(plugins))
+  for (const plugin of plugins)
+    mocks.files.set(
+      plugin.path,
+      `function onGenerate(config){config.order.push("${plugin.name}");return config}`,
+    )
+  const revoke = stubPluginImports()
+  try {
+    const store = usePluginsStore()
+    await store.setupPlugins()
+    const order = async () =>
+      (await store.onGenerateTrigger({ order: [] }, {} as App.Profile)).order
+    expect(await order()).toEqual(['one', 'two'])
+    store.plugins.reverse()
+    await store.savePlugins()
+    expect(await order()).toEqual(['two', 'one'])
+    expect(revoke).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

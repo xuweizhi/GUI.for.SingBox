@@ -7,7 +7,10 @@ const errors = vi.hoisted(() => vi.fn())
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@/lang', () => ({ default: { global: { t: (key: string) => key } } }))
 vi.mock('@/utils', () => ({ formatBytes: String, message: { error: errors, success: vi.fn() } }))
-vi.mock('@/stores', () => ({ useWebuiAuthStore: () => ({ handleUnauthorized: vi.fn() }) }))
+vi.mock('@/stores', () => ({
+  useAppSettingsStore: () => ({ flushSettings: vi.fn() }),
+  useWebuiAuthStore: () => ({ handleUnauthorized: vi.fn() }),
+}))
 vi.mock('@/utils/configPersistence', () => ({
   withConfigMutation: (operation: () => Promise<unknown>) => operation(),
 }))

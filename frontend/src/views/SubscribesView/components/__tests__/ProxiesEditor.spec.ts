@@ -251,6 +251,8 @@ it.each(['target', undefined])(
           Empty: true,
           Dropdown: true,
           VirtualList: true,
+          Radio: true,
+          CodeEditor: true,
           Divider: true,
         },
       },

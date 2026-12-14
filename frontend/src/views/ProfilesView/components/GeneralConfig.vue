@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { useI18n } from 'vue-i18n'
 
-import { ModeOptions, LogLevelOptions } from '@/constant/kernel'
+import { ModeOptions, LogLevelOptions, CoreCacheFileName } from '@/constant/kernel'
 import { useBool } from '@/hooks'
 import { generateSecureKey } from '@/utils'
 
@@ -102,7 +102,7 @@ const [showMore, toggleMore] = useBool(false)
       <template v-if="model.experimental.cache_file.enabled">
         <div class="form-item">
           {{ t('kernel.cache_file.path') }}
-          <Input v-model="model.experimental.cache_file.path" editable />
+          <code>{{ CoreCacheFileName }}</code>
         </div>
         <div class="form-item">
           {{ t('kernel.cache_file.cache_id') }}

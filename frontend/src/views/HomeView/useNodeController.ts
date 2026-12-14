@@ -448,6 +448,7 @@ export const useNodeController = (
     const current = () => !disposed && task.valid && context === health.context.value
     const release = acquireNodes(names)
     const handle = nodeLatencyScheduler.submit({
+      probeContext: health.probeContext,
       nodes: names,
       url: appSettingsStore.app.kernel.testUrl || DefaultTestURL,
       timeout: appSettingsStore.app.kernel.testTimeout || DefaultTestTimeout,

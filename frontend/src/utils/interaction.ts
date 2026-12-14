@@ -176,23 +176,19 @@ class Picker {
   ): Promise<{ ids: string[]; items: ResourceResultMap[T][] }> => {
     return new Promise((resolve, reject) => {
       const dom = document.createElement('div')
+      const { finish, dismiss } = trackDialog(dom, reject)
       const vnode = h(ResourceSelectComp, {
+        ...options,
         type: ResourceTypeMap[type],
         title,
         renderSlot: false,
         openImmediate: true,
         modelValue: initialValue,
-        onCancel() {
-          reject(i18n.global.t('common.canceled'))
-          render(null, dom)
-          dom.remove()
-        },
+        onCancel: dismiss,
         onSubmit(ids, items) {
           resolve({ ids, items } as any)
-          render(null, dom)
-          dom.remove()
+          finish()
         },
-        ...options,
       })
       bindAppContext(vnode)
       document.body.appendChild(dom)
@@ -210,6 +206,7 @@ class Picker {
       const { t } = i18n.global
       const dom = document.createElement('div')
       dom.style.cssText = ContainerCssText
+      const { finish } = trackDialog(dom, reject)
       const vnode = h(PickerComp<ValueType, PickerType>, {
         type,
         title,
@@ -217,10 +214,7 @@ class Picker {
         initialValue,
         onConfirm: resolve,
         onCancel: () => reject(t('common.canceled')),
-        onFinish: () => {
-          render(null, dom)
-          dom.remove()
-        },
+        onFinish: finish,
       })
       bindAppContext(vnode)
       document.body.appendChild(dom)
@@ -235,6 +229,20 @@ export function closeSessionDialogs() {
   for (const close of sessionDialogs) close()
 }
 
+function trackDialog(dom: HTMLElement, reject: (error: string) => void) {
+  const finish = () => {
+    if (!sessionDialogs.delete(dismiss)) return
+    render(null, dom)
+    dom.remove()
+  }
+  const dismiss = () => {
+    reject(i18n.global.t('common.canceled'))
+    finish()
+  }
+  sessionDialogs.add(dismiss)
+  return { finish, dismiss }
+}
+
 const buildConfirm = (
   title: string,
   message: string,
@@ -245,13 +253,7 @@ const buildConfirm = (
     const { t } = i18n.global
     const dom = document.createElement('div')
     dom.style.cssText = ContainerCssText
-    const dismiss = () => {
-      sessionDialogs.delete(dismiss)
-      reject(t('common.canceled'))
-      render(null, dom)
-      dom.remove()
-    }
-    sessionDialogs.add(dismiss)
+    const { finish } = trackDialog(dom, reject)
     const vnode = h(ConfirmComp, {
       title,
       message,
@@ -259,11 +261,7 @@ const buildConfirm = (
       cancel,
       onConfirm: resolve,
       onCancel: () => reject(t('common.canceled')),
-      onFinish: () => {
-        sessionDialogs.delete(dismiss)
-        render(null, dom)
-        dom.remove()
-      },
+      onFinish: finish,
     })
     bindAppContext(vnode)
     document.body.appendChild(dom)
@@ -281,16 +279,14 @@ export const prompt = <T>(
   return new Promise<T>((resolve, reject) => {
     const dom = document.createElement('div')
     dom.style.cssText = ContainerCssText
+    const { finish } = trackDialog(dom, reject)
     const vnode = h(PromptComp, {
       title,
       initialValue,
       props,
       onSubmit: resolve,
       onCancel: () => reject(t('common.canceled')),
-      onFinish: () => {
-        render(null, dom)
-        dom.remove()
-      },
+      onFinish: finish,
     })
     bindAppContext(vnode)
     document.body.appendChild(dom)

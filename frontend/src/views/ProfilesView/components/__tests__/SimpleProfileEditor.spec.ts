@@ -69,7 +69,7 @@ describe('SimpleProfileEditor', () => {
           Tag: { template: '<span><slot /></span>' },
           Button: { template: '<button @click="$emit(\'click\')"><slot /></button>' },
           Switch: {
-            props: ['modelValue'],
+            props: ['modelValue', 'size'],
             template:
               '<input type="checkbox" :checked="modelValue" @change="$emit(\'change\', $event.target.checked); $emit(\'update:modelValue\', $event.target.checked)" />',
           },
@@ -142,7 +142,7 @@ describe('SimpleProfileEditor', () => {
               '<div><button v-for="o in options" :key="o.value" :data-radio="o.value" @click="$emit(\'update:modelValue\', o.value)">{{ o.label }}</button></div>',
           },
           Input: {
-            props: ['modelValue'],
+            props: ['modelValue', 'size'],
             template:
               '<input v-bind="$attrs" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
           },
@@ -209,7 +209,7 @@ describe('SimpleProfileEditor', () => {
           Select: true,
           Radio: true,
           Input: {
-            props: ['modelValue'],
+            props: ['modelValue', 'size'],
             template:
               '<input v-bind="$attrs" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
           },

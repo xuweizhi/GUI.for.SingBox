@@ -1,9 +1,11 @@
 package bridge
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,7 +44,32 @@ func resolvePath(path string) string {
 	return filepath.ToSlash(filepath.Clean(path))
 }
 
+// A cache can be registered through a symlinked directory before the cache
+// itself exists. Resolve the longest existing parent for ownership comparisons,
+// but continue performing I/O at the user's original path.
+func resourcePathKey(path string) string {
+	full := resolvePath(path)
+	dir := full
+	for {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			rest, _ := filepath.Rel(dir, full)
+			return filepath.ToSlash(filepath.Join(real, rest))
+		} else if !os.IsNotExist(err) {
+			return full
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return full
+		}
+		dir = parent
+	}
+}
+
 func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
+	return atomicWriteFrom(path, bytes.NewReader(data), mode)
+}
+
+func atomicWriteFrom(path string, source io.Reader, mode os.FileMode) error {
 	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
@@ -59,7 +86,7 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 		temp.Close()
 		return err
 	}
-	if _, err := temp.Write(data); err != nil {
+	if _, err := io.Copy(temp, source); err != nil {
 		temp.Close()
 		return err
 	}

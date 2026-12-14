@@ -28,7 +28,8 @@ describe('review clearing missing rule set references', () => {
     ['DNS', DnsRulesConfig],
   ] as const)(
     '%s preserves the valid reference when removing a missing ruleset',
-    async (_name, component) => {
+    async (name, component) => {
+      const servers = [{ label: 'DNS', value: 'server' }]
       const rule = {
         id: 'rule-1',
         type: RuleType.RuleSet,
@@ -44,13 +45,12 @@ describe('review clearing missing rule set references', () => {
           modelValue: [rule],
           inboundOptions: [],
           outboundOptions: [{ label: 'Proxy', value: 'proxy' }],
-          serverOptions: [{ label: 'DNS', value: 'server' }],
-          serversOptions: [{ label: 'DNS', value: 'server' }],
+          ...(name === 'route'
+            ? { serverOptions: servers, outbounds: [] }
+            : { serversOptions: servers }),
           ruleSet: [{ id: 'present', tag: 'Present' }],
-          outbounds: [],
         },
         global: {
-          config: { warnHandler: () => {} },
           stubs: {
             Empty: true,
             Divider: true,

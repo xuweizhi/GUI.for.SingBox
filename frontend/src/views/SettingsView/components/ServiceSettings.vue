@@ -46,6 +46,7 @@ onMounted(reload)
     </div>
     <div v-if="status">
       {{ t(status.running ? 'common.coreRunning' : 'common.coreStopped') }} ·
+      {{ t(status.scheduler ? 'service.scheduler' : 'service.schedulerStopped') }} ·
       {{ t(status.worker ? 'service.worker' : 'service.degraded') }}
       <strong v-if="status.recovery">{{ t('service.recoveryFailed') }}</strong>
     </div>

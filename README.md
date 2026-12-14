@@ -14,8 +14,8 @@ GUI.for.SingBox 现在是一个仅面向服务端的 **headless + WebUI** sing-b
 ## 环境要求
 
 - Go：版本以 `go.mod` 为准
-- Node.js
-- pnpm
+- Node.js（发布构建使用 26.12.1）
+- pnpm（发布构建使用 10.23.0）
 - Linux（生产部署目标）
 
 不再需要 Wails CLI、GTK 或 WebKit 开发库。
@@ -75,6 +75,18 @@ WEBUI_TOKEN=replace-with-a-long-random-token \
 
 节点收藏、连接筛选、分流和 DNS 诊断、订阅用量刷新，以及 ZIP 和 WebDAV 备份的操作说明见[功能指南](docs/features/karing-adoption.md)。
 
+## 保存、应用与恢复
+
+- 可在多个标签页编辑。设置和配置表单会保留其他页面已保存的独立修改。若同一字段或有序列表发生冲突，请先复制未提交的内容，重新加载最新配置后再编辑。
+- 保存配置后，页面仍连接当前运行的核心。仅修改运行端口或 TUN 时会保留未应用的配置。通过管理服务重启核心时，如果新配置无法启动，服务会尝试恢复原配置。出现恢复提示时，请先检查日志和实际进程归属。
+- 订阅内的节点名称必须唯一。使用不同订阅时可以重名。批量更新会跳过已停用的项目。若多个项目共用一个缓存或本地源文件，请先为每个可写缓存设置独立路径。
+- 选择核心代理后，如果核心没有可用的代理端口，请求会报错。后台任务预览采用服务所在时区，浏览器执行的任务使用浏览器时区。
+- 普通文本请求的响应上限为 32 MiB，订阅请求为 16 MiB，按读取的正文大小计算。超过上限时会保留原缓存。二进制规则集通过临时文件下载，校验成功后再替换。单次 WebUI RPC 请求体上限仍为 16 MiB，较大的编辑内容可能需要拆分。
+
+## 日志保留
+
+默认保留 14 天的日志。任务历史从文件尾部读取最近 200 条，跳过超过 256 KiB 的单条记录。Linux 服务每分钟检查正在写入的核心日志。文件达到 64 MiB 后，会尝试压缩并归档前 32 MiB，同时保持核心的日志文件描述符可用。文件系统不支持在线移除文件前段时，服务保留原文件，在下次打开该大文件前再尝试轮转。繁忙或无法在线轮转的系统需留意剩余磁盘空间。
+
 ## 与其他 sing-box 服务共存
 
 本服务不再修改宿主机系统代理或系统 DNS，也不会创建托盘、窗口或桌面自启动项。请求代理选择 `None` 时明确直连；选择 `System` 时根据目标地址读取进程环境中的 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 和 `NO_PROXY`，也支持对应的小写变量。协议专用变量优先于 `ALL_PROXY`，命中 `NO_PROXY` 的目标绕过环境代理。
@@ -120,10 +132,11 @@ sudo systemctl enable --now gui.for.singbox-headless
 
 - `--no-install`：跳过 `pnpm install`
 - `--service <name>`：指定 systemd unit
+- `--install-path <绝对路径>`：指定自定义 unit 的程序文件，必须与 ExecStart 一致
 - `--status-only`：只查看服务状态
 - `--restart-only`：仅重启服务
 
-脚本只重启指定的 GUI.for.SingBox unit，不会操作其他 sing-box 管理服务。升级时请保留已有 `build/bin/data/`。
+脚本先核对指定 unit 的 ExecStart。按示例安装时，脚本会在 `/opt/GUI.for.SingBox/` 原子替换程序并保留 `GUI.for.SingBox.previous`。重启失败或显式设置的 `WEBUI_HEALTH_URL` 检查失败时，脚本会尝试恢复原程序并重启。若 unit 直接从当前仓库的 `build/bin/GUI.for.SingBox` 启动，脚本先在同目录构建临时程序，再保存旧版本并替换。两种安装方式都会核查服务是否处于活动状态。升级前请备份实际程序同级的 `data/`，脚本不会迁移数据目录。
 
 ## 测试
 
@@ -131,7 +144,16 @@ sudo systemctl enable --now gui.for.singbox-headless
 make test
 ```
 
-该命令包含 Go 单元测试、前端类型检查、前端单元测试和部署脚本检查。
+该命令包含生产构建、Go 单元测试、前端类型检查、前端单元测试、任务路径保护和部署脚本检查。运行前请先执行 `make install`。需要在本机验证真实核心时，可将 `SING_BOX_DNS_TEST_BINARY` 设为一个可执行文件的绝对路径，并将 `SING_BOX_TEST_BINARIES` 设为以冒号分隔的核心绝对路径列表。未提供核心时部分集成测试会跳过。
+
+进一步检查可执行以下命令。
+
+```bash
+go vet ./...
+go test -race -count=1 ./...
+(cd frontend && pnpm lint:utilities && pnpm exec oxlint . && pnpm exec eslint .)
+shellcheck scripts/*.sh
+```
 
 ## 主要目录
 

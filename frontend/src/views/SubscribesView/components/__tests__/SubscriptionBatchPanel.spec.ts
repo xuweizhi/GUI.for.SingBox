@@ -117,12 +117,15 @@ it('checks server-mapped runtime names once and cancels when the core changes', 
   await click('batch.check')
   expect(mocks.targets).toHaveBeenCalledExactlyOnceWith(123, 'profile', { a: 'saved' })
   expect(mocks.submit).toHaveBeenCalledExactlyOnceWith({
+    probeContext: expect.any(Function),
     nodes: ['one', 'two'],
     url: 'http://localhost/',
     timeout: 3000,
     concurrency: 3,
   })
+  const context = mocks.submit.mock.calls[0]![0].probeContext
   mocks.kernel.pid = 456
+  expect(JSON.parse(context('one'))[0]).toBe(123)
   await flushPromises()
   expect(cancel).toHaveBeenCalledOnce()
   pending.resolve({ success: 2, failure: 0 })

@@ -31,6 +31,7 @@ type coreApplySnapshot struct {
 	Runtime string `json:"runtime"`
 }
 type coreApplyRequest struct {
+	Revisions map[string]string `json:"revisions,omitempty"`
 	Expected  coreApplySnapshot `json:"expected"`
 	Operation string            `json:"operation"`
 	Catalog   json.RawMessage   `json:"catalog"`
@@ -196,7 +197,7 @@ func ownsLocalController(ctx context.Context, pid, port int) bool {
 }
 
 func (a *App) launchReady(launch coreLaunch, config []byte) (int, error) {
-	result := a.ExecBackground(launch.Path, launch.Args, "", "", ExecOptions{PidFile: headlessCorePidFilePath, LogFile: logFilePath("core", time.Now()), Env: launch.Env})
+	result := a.ExecBackground(launch.Path, launch.Args, "", "", ExecOptions{PidFile: headlessCorePidFilePath, LogFile: logFilePath("core", time.Now()), Env: launch.Env, requireNew: true})
 	if !result.Flag {
 		return 0, errors.New("launch failed")
 	}
@@ -383,6 +384,12 @@ func (a *App) applyCandidate(req coreApplyRequest) (coreApplyResult, error) {
 		return empty, errors.New("candidate unavailable")
 	}
 	defer os.Remove(path)
+	// Runtime-only edits use the installed document and Expected snapshot.
+	if req.Revisions != nil {
+		if err := checkCoreRevisions(req.Revisions); err != nil {
+			return empty, err
+		}
+	}
 	return a.applyLocked(req, config)
 }
 
@@ -468,10 +475,21 @@ func (a *App) recoverCoreApply() (bool, error) {
 	active, _ := os.ReadFile(resolvePath(headlessCoreConfigFilePath))
 	pid := a.findOwnedCore(currentConfig().Kernel.Branch, launch.Args)
 	if pid > 0 {
-		if controllerReady(pid, active) && (digestBytes(active) == r.Previous.Active || digestBytes(active) == r.Candidate) {
-			return true, os.Remove(resolvePath(applyJournal))
+		// A stopped journal can describe a partially written pair. Only
+		// accept phases in which the matching core could have been launched.
+		if r.Phase != "prepared" && r.Phase != "installed" && r.Phase != "ready" {
+			return true, errors.New("unexpected running core during recovery")
 		}
-		return true, errors.New("running core needs manual verification")
+		if err := r.verifyRuntime(); err != nil {
+			return true, err
+		}
+		if !controllerReady(pid, active) {
+			return true, errors.New("running core needs manual verification")
+		}
+		return true, os.Remove(resolvePath(applyJournal))
+	}
+	if uncertainProcess() {
+		return true, errors.New("core ownership uncertain during recovery")
 	}
 	switch r.Phase {
 	case "ready":

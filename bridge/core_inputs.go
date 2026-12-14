@@ -55,7 +55,11 @@ func (a *App) coreInputsUnchanged(snap coreApplySnapshot) bool {
 
 // runtimeFiles records the executable and local inputs opened at startup.
 // Cache databases and remote rules are managed by sing-box itself.
-type runtimeFiles map[string]os.FileInfo
+type runtimeFile struct {
+	info     os.FileInfo
+	revision string
+}
+type runtimeFiles map[string]runtimeFile
 
 func snapshotRuntimeFiles(binary, directory string, config []byte) runtimeFiles {
 	var root map[string]any
@@ -69,7 +73,11 @@ func snapshotRuntimeFiles(binary, directory string, config []byte) runtimeFiles 
 				path = filepath.Join(directory, path)
 			}
 			// If we can't identify a file, don't assume a later apply is safe to skip.
-			files[path], _ = os.Stat(path)
+			if _, exists := files[path]; !exists {
+				info, _ := os.Stat(path)
+				revision, _ := fileRevision(path)
+				files[path] = runtimeFile{info, revision}
+			}
 		}
 	}
 	add(binary)
@@ -112,10 +120,12 @@ func snapshotRuntimeFiles(binary, directory string, config []byte) runtimeFiles 
 }
 
 func (files runtimeFiles) unchanged() bool {
-	for path, before := range files {
+	for path, record := range files {
+		before := record.info
 		after, err := os.Stat(path)
 		if before == nil || err != nil || !os.SameFile(before, after) ||
-			before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || before.Mode() != after.Mode() {
+			before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || before.Mode() != after.Mode() ||
+			record.revision == "" || checkFileRevision(path, record.revision) != nil {
 			return false
 		}
 	}

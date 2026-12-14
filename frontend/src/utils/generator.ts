@@ -4,6 +4,7 @@ import { ReadFile, WriteFile } from '@/bridge'
 import { DefaultTestURL } from '@/constant/app'
 import {
   CoreConfigFilePath,
+  CoreCacheFileName,
   HeadlessDefaultRoutingMark,
   LegacyDefaultDomainResolverTags,
   SystemDnsResolverTag,
@@ -11,7 +12,6 @@ import {
 import { Branch } from '@/enums/app'
 import {
   DnsServer,
-  Inbound,
   Outbound,
   RuleAction,
   RuleActionReject,
@@ -37,8 +37,15 @@ import {
 } from '@/utils'
 import { stateDirectory } from '@/utils/tailscale'
 
-import { makeNodeCatalog, profileNodeKey, subscriptionNodeKey } from './nodePreferences'
+import { generateInbounds } from './inbounds'
+import {
+  makeNodeCatalog,
+  profileFingerprint,
+  profileNodeKey,
+  subscriptionNodeKey,
+} from './nodePreferences'
 import { findOutboundGraphIssues, getOutboundRole, getPrimaryProxyOutbound } from './outboundPolicy'
+import { dnsIndex, outboundIndex, profileIssues } from './profileReferences'
 import { compileQuickDnsRules, compileQuickRouteRules } from './quickRules'
 import { compileServiceDns } from './serviceDns'
 import {
@@ -49,21 +56,19 @@ import {
   parseSubscriptionDnsAddresses,
 } from './subscriptionConfig'
 
-const _generateRule = (
-  rule: App.Rule | App.DnsRule,
-  rule_set: App.ProfileRuleSet[],
-  inbounds: App.Inbound[],
-) => {
-  const getInbound = (id: string) => inbounds.find((v) => v.id === id)?.tag
-  const getRuleset = (id: string) => rule_set.find((v) => v.id === id)?.tag
+const ruleIndex = (rulesets: App.ProfileRuleSet[], inbounds: App.Inbound[]) => ({
+  inbounds: new Map(inbounds.filter((entry) => entry.enable).map((entry) => [entry.id, entry.tag])),
+  rulesets: new Map(rulesets.map((entry) => [entry.id, entry.tag])),
+})
 
+const generateRule = (rule: App.Rule | App.DnsRule, index: ReturnType<typeof ruleIndex>) => {
   const extra: Recordable = { action: rule.action, invert: rule.invert ? true : undefined }
   if (rule.type === RuleType.Inline) {
     deepAssign(extra, JSON.parse(rule.payload))
   } else if (rule.type === RuleType.RuleSet) {
-    extra[rule.type] = rule.payload.split(',').map((id) => getRuleset(id))
+    extra[rule.type] = rule.payload.split(',').map((id) => index.rulesets.get(id))
   } else if (rule.type === RuleType.Inbound) {
-    extra[rule.type] = getInbound(rule.payload)
+    extra[rule.type] = index.inbounds.get(rule.payload)
   } else if ([RuleType.IpIsPrivate, RuleType.IpAcceptAny].includes(rule.type as any)) {
     extra[rule.type] = rule.payload === 'true'
   } else if (rule.type === RuleType.ClashMode) {
@@ -84,68 +89,18 @@ const _generateRule = (
   return extra
 }
 
-const findOutbound = (id: string, outbounds: Pick<App.Outbound, 'id' | 'tag' | 'type'>[], native?: App.Profile['native']) =>
-  outbounds.find((entry) => entry.id === id) ||
-  native?.outbounds?.find((entry) => entry.tag === id) ||
-  native?.endpoints?.find((entry) => entry.tag === id)
-
-const dnsServerTag = (id: string, dns: App.Dns, native?: App.Profile['native']): string | undefined =>
-  dns.servers.find((entry) => entry.id === id)?.tag ||
-  native?.dnsServers?.find((entry, index) =>
-    !entry._gui_id && (entry.tag === id || (!entry.type && id === `dns-${index}`)),
-  )?.tag ||
-  (id === SystemDnsResolverTag ? SystemDnsResolverTag : undefined)
-
 const generateExperimental = (profile: App.Profile) => {
   const { clash_api, cache_file } = profile.experimental
   const { store_rdrc, rdrc_timeout: _timeout, ...cache } = cache_file
   return {
     clash_api: {
       ...clash_api,
-      external_ui_download_detour: findOutbound(clash_api.external_ui_download_detour, profile.outbounds, profile.native)?.tag,
+      external_ui_download_detour: outboundIndex(profile.outbounds, profile.native).get(
+        clash_api.external_ui_download_detour,
+      )?.tag,
     },
     cache_file: { ...cache, store_dns: cache.store_dns ?? store_rdrc },
   }
-}
-
-const generateInbounds = (inbounds: App.Inbound[]) => {
-  return inbounds.flatMap((inbound) => {
-    if (!inbound.enable) return []
-    if (inbound.type !== Inbound.Tun && inbound.type !== Inbound.Direct) {
-      const users = inbound[inbound.type]!.users.map((user) => {
-        const separator = user.indexOf(':')
-        return {
-          username: separator === -1 ? user : user.slice(0, separator),
-          password: separator === -1 ? '' : user.slice(separator + 1),
-        }
-      })
-      return {
-        type: inbound.type,
-        tag: inbound.tag,
-        ...inbound[inbound.type]!.listen,
-        users: users.length > 0 ? users : undefined,
-      }
-    }
-    if (inbound.type === Inbound.Direct) {
-      return {
-        type: inbound.type,
-        tag: inbound.tag,
-        ...inbound.direct!.listen,
-        ...(inbound.direct!.network ? { network: inbound.direct!.network } : {}),
-      }
-    }
-    if (inbound.type === Inbound.Tun) {
-      return {
-        type: inbound.type,
-        tag: inbound.tag,
-        ...inbound.tun!,
-        route_address: inbound.tun!.route_address?.length ? inbound.tun!.route_address : undefined,
-        route_exclude_address: inbound.tun!.route_exclude_address?.length
-          ? inbound.tun!.route_exclude_address
-          : undefined,
-      }
-    }
-  })
 }
 
 const generateOutbounds = async (
@@ -171,6 +126,8 @@ const generateOutbounds = async (
     {
       name: string
       proxies: Recordable[]
+      byTag: Map<string, Recordable>
+      tagsById: Map<string, string>
       subscription: App.Subscription
       nodeIds?: Map<string, string>
       dnsTags: Map<string, string>
@@ -181,6 +138,7 @@ const generateOutbounds = async (
     }
   >()
   const proxiesByTag = new Map<string, Recordable>()
+  const profileTags = new Set<string>()
   const runtimeTags = new WeakMap<Recordable, string>()
   const endpointTags = new Set<string>()
   const builtInProxiesSet = new Set<string>()
@@ -197,17 +155,18 @@ const generateOutbounds = async (
   }
   outbounds.forEach((outbound) => {
     if (!outbound.tag) throw new Error('Outbound tag cannot be empty')
-    if (outbounds.some((other) => other !== outbound && other.tag === outbound.tag)) {
+    if (profileTags.has(outbound.tag)) {
       throw new Error(`Duplicate outbound tag: ${outbound.tag}`)
     }
+    profileTags.add(outbound.tag)
     usedRuntimeTags.add(outbound.tag)
     nodeIdentities?.keys.set(
       outbound.tag, profileNodeKey(nodeIdentities.profileId, 'outbound', outbound.id),
     )
   })
   for (const entry of [...(native.outbounds || []), ...(native.endpoints || [])]) {
-    if (proxiesByTag.has(entry.tag) || outbounds.some((outbound) => outbound.tag === entry.tag))
-      throw new Error(`Duplicate native outbound tag: ${entry.tag}`)
+    if (profileTags.has(entry.tag)) throw new Error(`Duplicate native outbound tag: ${entry.tag}`)
+    profileTags.add(entry.tag)
     usedRuntimeTags.add(entry.tag)
     proxiesByTag.set(entry.tag, deepClone(entry))
   }
@@ -239,7 +198,8 @@ const generateOutbounds = async (
       if (parsed.some((proxy) => !proxy || typeof proxy.tag !== 'string' || !proxy.tag.trim())) {
         throw new Error(`Invalid subscription data: ${subscription.name || subscriptionId}`)
       }
-      if (new Set(parsed.map((proxy) => proxy.tag)).size !== parsed.length) {
+      const byTag = new Map<string, Recordable>(parsed.map((proxy) => [proxy.tag, proxy]))
+      if (byTag.size !== parsed.length) {
         throw new Error(
           `Duplicate node tags in subscription: ${subscription.name || subscriptionId}`,
         )
@@ -261,6 +221,8 @@ const generateOutbounds = async (
       subscriptionCache.set(subscriptionId, {
         name: subscription.name || subscriptionId,
         proxies: parsed,
+        byTag,
+        tagsById: new Map((subscription.proxies || []).map((entry) => [entry.id, entry.tag])),
         subscription,
         nodeIds: nodeIdentities
           ? new Map((subscription.proxies || []).map((node) => [node.tag, node.id]))
@@ -326,18 +288,14 @@ const generateOutbounds = async (
   }
   const registerDependency = async (subscriptionId: string, tag: string): Promise<string> => {
     const subscription = await getSubscriptionProxies(subscriptionId)
-    const proxy = subscription.proxies.find((entry) => entry.tag === tag)
+    const proxy = subscription.byTag.get(tag)
     if (proxy) return registerProxy(proxy, subscriptionId)
     if ([Outbound.Direct, Outbound.Block].includes(tag as Outbound)) {
       builtInProxiesSet.add(tag)
       return tag
     }
     // Manually authored nodes may deliberately reference an existing profile strategy.
-    if (
-      outbounds.some((entry) => entry.tag === tag) ||
-      [...(native.outbounds || []), ...(native.endpoints || [])].some((entry) => entry.tag === tag)
-    )
-      return tag
+    if (profileTags.has(tag)) return tag
     throw new Error(`Referenced node "${tag}" not found in subscription ${subscription.name}`)
   }
   const registerProxy = async (proxy: Recordable, subscriptionId: string): Promise<string> => {
@@ -401,10 +359,7 @@ const generateOutbounds = async (
     lastKnownTag: string,
   ) => {
     const subscription = await getSubscriptionProxies(subscriptionId)
-    const metadata = subscription.subscription.proxies.find((candidate) => candidate.id === nodeId)
-    const proxy = subscription.proxies.find(
-      (candidate) => candidate.tag === (metadata?.tag || lastKnownTag),
-    )
+    const proxy = subscription.byTag.get(subscription.tagsById.get(nodeId) || lastKnownTag)
     if (!proxy)
       throw new Error(
         `Proxy "${lastKnownTag || nodeId}" not found in subscription ${subscription.name}`,
@@ -736,8 +691,10 @@ const generateRoute = (
   primaryProxyOutbound?: string,
   resources?: GenerationResources,
 ) => {
-  const getOutbound = (id: string) => findOutbound(id, outbounds, native)?.tag
-  const getDnsServer = (id: string) => dnsServerTag(id, dns, native)
+  const outputs = outboundIndex(outbounds, native)
+  const getOutbound = (id: string) => outputs.get(id)?.tag
+  const resolvers = dnsIndex(dns, native)
+  const getDnsServer = (id: string) => resolvers.get(id)
   const configuredDefaultResolver = getDnsServer(route.default_domain_resolver.server)
   const nativeResolverTag =
     dns.servers.find((server) => server.type === DnsServer.Local)?.tag || SystemDnsResolverTag
@@ -746,7 +703,7 @@ const generateRoute = (
     !LegacyDefaultDomainResolverTags.some((tag) => tag === configuredDefaultResolver)
       ? configuredDefaultResolver
       : nativeResolverTag
-  const isInboundEnabled = (id: string) => inbounds.find((v) => v.id === id)?.enable
+  const index = ruleIndex(route.rule_set, inbounds)
 
   const rulesetsStore = resources?.rulesets ?? useRulesetsStore()
 
@@ -784,10 +741,10 @@ const generateRoute = (
     if (!rule.enable) {
       return []
     }
-    if (rule.type === RuleType.Inbound && !isInboundEnabled(rule.payload)) {
+    if (rule.type === RuleType.Inbound && !index.inbounds.has(rule.payload)) {
       return []
     }
-    const extra: Recordable = _generateRule(rule, route.rule_set, inbounds)
+    const extra: Recordable = generateRule(rule, index)
 
     if (rule.action === RuleAction.Route) {
       extra.outbound = getOutbound(rule.outbound)
@@ -835,7 +792,7 @@ const generateRoute = (
             ? ruleset.native_path
             : undefined
         if (!extra.path) throw new Error(`Local rule-set not found: ${ruleset.tag || ruleset.path}`)
-        extra.format = ruleset.format
+        extra.format = _ruleset?.format ?? ruleset.format
       } else if (ruleset.type === RulesetType.Remote) {
         extra.url = ruleset.url
         extra.format = ruleset.format
@@ -868,8 +825,10 @@ export const generateDnsTransports = (
   outbounds: Pick<App.Outbound, 'id' | 'tag' | 'type'>[],
   native?: App.Profile['native'],
 ) => {
-  const getOutbound = (id: string) => findOutbound(id, outbounds, native)
-  const getDnsServer = (id: string) => dnsServerTag(id, dns, native)
+  const outputs = outboundIndex(outbounds, native)
+  const getOutbound = (id: string) => outputs.get(id)
+  const resolvers = dnsIndex(dns, native)
+  const getDnsServer = (id: string) => resolvers.get(id)
   const servers: Recordable[] = dns.servers.flatMap((server) => {
     const extra: Recordable = {}
     if (
@@ -944,6 +903,7 @@ export const generateDnsTransports = (
     const index = servers.findIndex((entry) => entry.tag === (modeled?.tag || server.tag))
     if (index >= 0) {
       const generated = servers[index]!
+      if (server.type && server.type !== generated.type) continue
       const retained = deepClone(server)
       delete retained._gui_id
       for (const key of [
@@ -981,7 +941,8 @@ const generateDns = (
   quickRules?: App.QuickRuleLists,
   serviceRules: App.Rule[] = [],
 ) => {
-  const getDnsServer = (id: string) => dnsServerTag(id, dns, native)
+  const resolvers = dnsIndex(dns, native)
+  const getDnsServer = (id: string) => resolvers.get(id)
   const extra: Recordable = {}
   if (dns.strategy !== Strategy.Default) {
     extra.strategy = dns.strategy
@@ -991,18 +952,21 @@ const generateDns = (
   }
   const servers = generateDnsTransports(dns, outbounds, native)
 
-  const isInboundEnabled = (id: string) => inbounds.find((v) => v.id === id)?.enable
+  const index = ruleIndex(rule_set, inbounds)
   const localDnsTag =
+    dns.servers.find((server) => server.id === 'Local-DNS' || server.tag === 'Local-DNS')?.tag ||
     dns.servers.find(
       (server) =>
-        server.id === 'Local-DNS' ||
-        (!server.detour &&
-          ![DnsServer.FakeIP, DnsServer.Hosts, DnsServer.Local].includes(server.type as any)),
+        !server.detour &&
+        ![DnsServer.FakeIP, DnsServer.Hosts, DnsServer.Local].includes(server.type as any),
     )?.tag ||
     dns.servers.find((server) => server.type === DnsServer.Local)?.tag ||
     SystemDnsResolverTag
   const fakeIpTag = dns.servers.find((server) => server.type === DnsServer.FakeIP)?.tag
-  const remoteDnsTag = getDnsServer(dns.final)
+  const remoteDnsTag =
+    (dns.preset === 'smart' || dns.preset === 'fakeip'
+      ? dns.servers.find((server) => server.id === 'Remote-DNS' || server.tag === 'Remote-DNS')?.tag
+      : undefined) || getDnsServer(dns.final)
   const quickDnsRules = compileQuickDnsRules(quickRules, {
     local: localDnsTag,
     remote: remoteDnsTag,
@@ -1022,10 +986,10 @@ const generateDns = (
     if (!rule.enable) {
       return []
     }
-    if (rule.type === RuleType.Inbound && !isInboundEnabled(rule.payload)) {
+    if (rule.type === RuleType.Inbound && !index.inbounds.has(rule.payload)) {
       return []
     }
-    const extra: Recordable = _generateRule(rule, rule_set, inbounds)
+    const extra: Recordable = generateRule(rule, index)
     if (rule.type === RuleType.Inline && rule.payload.includes('__is_fake_ip')) {
       if (!dns.servers.find((v) => v.type === DnsServer.FakeIP)) {
         return []
@@ -1134,6 +1098,8 @@ export const generateConfig = async (
   } = options
 
   const profile = deepClone(originalProfile)
+  const issue = profileIssues(profile)[0]
+  if (issue) throw new Error(`${issue.path}: ${issue.reason} ${issue.value}`)
   const dns = generateDns(
     profile.dns,
     profile.route.rule_set,
@@ -1153,12 +1119,9 @@ export const generateConfig = async (
   ]
   const native = deepClone(profile.native || {})
   const dnsRenames = new Map<string, string | undefined>()
+  const dnsTagsById = new Map(profile.dns.servers.map(({ id, tag }) => [id, tag]))
   for (const server of native.dnsServers || []) {
-    if (server._gui_id)
-      dnsRenames.set(
-        server.tag,
-        profile.dns.servers.find((entry) => entry.id === server._gui_id)?.tag,
-      )
+    if (server._gui_id) dnsRenames.set(server.tag, dnsTagsById.get(server._gui_id))
   }
   for (const node of [...(native.outbounds || []), ...(native.endpoints || [])]) {
     for (const field of ['domain_resolver', 'address_resolver']) {
@@ -1235,6 +1198,7 @@ export const generateConfig = async (
     }
   }
 
+  if (config.experimental?.cache_file) config.experimental.cache_file.path = CoreCacheFileName
   return config
 }
 
@@ -1246,10 +1210,11 @@ export const generateConfigDocument = async (
   const header = `DO NOT EDIT - Generated by ${APP_TITLE}`
 
   const keys = new Map<string, string>()
+  const profileDigest = profileFingerprint(profile)
   const _config = await generateConfig(profile, { nodeKeys: keys, resources })
   const config = await beforeWrite(_config)
 
-  config.experimental.cache_file.path = 'cache.db'
+  if (config.experimental?.cache_file) config.experimental.cache_file.path = CoreCacheFileName
 
   const text = JSON.stringify({ $schema: header, ...config }, null, 2)
   const activeKeys = new Map<string, string>()
@@ -1260,7 +1225,7 @@ export const generateConfigDocument = async (
       if (key) activeKeys.set(node.tag, key)
     }
   }
-  return { text, catalog: makeNodeCatalog(text, profile.id, activeKeys) }
+  return { text, catalog: { ...makeNodeCatalog(text, profile.id, activeKeys), profileDigest } }
 }
 
 export const generateConfigFile = async (

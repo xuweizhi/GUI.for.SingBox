@@ -297,7 +297,18 @@ const plugins = new Proxy(
       return 'Success'
     },
     RemoveFile: async (target) => {
-      await rm(resolvePath(target), { recursive: true, force: true })
+      if (typeof target !== 'string' || !target.trim()) {
+        throw new Error('refusing to remove an empty path')
+      }
+      const base = path.resolve(state.basePath)
+      const resolved = path.resolve(base, target)
+      const relativeBase = path.relative(resolved, base)
+      const containsApp = relativeBase === '' || (!path.isAbsolute(relativeBase) &&
+        relativeBase !== '..' && !relativeBase.startsWith('..' + path.sep))
+      if (containsApp || resolved === path.parse(resolved).root) {
+        throw new Error('refusing to remove a reserved directory')
+      }
+      await rm(resolved, { recursive: true, force: true })
       return 'Success'
     },
     CopyFile: async (source, target) => {

@@ -1,3 +1,4 @@
+import { watch } from 'vue'
 import { createI18n } from 'vue-i18n'
 
 import { ReadFile } from '@/bridge'
@@ -22,6 +23,16 @@ const i18n = createI18n({
   missingWarn: false,
   messages,
 })
+
+if (typeof document !== 'undefined') {
+  watch(
+    () => [i18n.global.locale.value, i18n.global.availableLocales] as const,
+    ([locale, available]) => {
+      if (available.includes(locale)) document.documentElement.lang = locale
+    },
+    { immediate: true },
+  )
+}
 
 export const loadLocale = async (locale = i18n.global.locale.value) => {
   if (![Lang.ZH, Lang.EN].includes(locale as Lang)) {

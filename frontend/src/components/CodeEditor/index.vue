@@ -10,10 +10,6 @@ import { Compartment, EditorState } from '@codemirror/state'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { keymap, placeholder as Placeholder } from '@codemirror/view'
 import { EditorView, basicSetup } from 'codemirror'
-import * as parserBabel from 'prettier/parser-babel'
-import * as parserYaml from 'prettier/parser-yaml'
-import estreePlugin from 'prettier/plugins/estree'
-import * as prettier from 'prettier/standalone'
 import { watch, onUnmounted, onMounted, useTemplateRef, inject } from 'vue'
 
 import { ClipboardSetText } from '@/bridge'
@@ -103,6 +99,13 @@ const formatDoc = async (view: EditorView) => {
   const content = view.state.doc.toString()
   const cursor = view.state.selection.ranges[0]?.from || 0
   try {
+    const [parserBabel, parserYaml, { default: estreePlugin }, prettier] = await Promise.all([
+      import('prettier/parser-babel'),
+      import('prettier/parser-yaml'),
+      import('prettier/plugins/estree'),
+      import('prettier/standalone'),
+    ])
+    if (disposed || !props.editable || view.state.doc.toString() !== content) return
     const parser = { javascript: 'babel', yaml: 'yaml', json: 'json' }[props.lang]
     const plugins = {
       javascript: [parserBabel, estreePlugin],

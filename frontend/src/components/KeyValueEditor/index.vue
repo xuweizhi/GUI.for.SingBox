@@ -1,12 +1,16 @@
 <script lang="ts" setup>
 import { computed, ref, watch } from 'vue'
 
+import { registerKeyValidation } from '@/hooks/useKeyValidation'
+
 interface Props {
+  kind?: 'env' | 'header' | 'key'
   modelValue?: Recordable
   placeholder?: [string, string]
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  kind: 'key',
   modelValue: () => ({}),
   placeholder: () => ['key', 'value'],
 })
@@ -27,19 +31,34 @@ const handleAdd = () => {
   emitUpdate()
 }
 
-const duplicateKeys = computed(() => {
+const validationError = computed(() => {
   const seen = new Set<string>()
-  return entries.value.some(([key]) => {
-    if (seen.has(key)) return true
-    seen.add(key)
-    return false
-  })
+  for (const [key, value] of entries.value) {
+    if (
+      !key.trim() ||
+      key.includes('\0') ||
+      (props.kind === 'env' && (key.includes('=') || value.includes('\0'))) ||
+      (props.kind === 'header' &&
+        (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /[\r\n]/.test(value)))
+    ) {
+      return 'common.invalidKey'
+    }
+    const normalized = props.kind === 'header' ? key.toLowerCase() : key
+    if (seen.has(normalized)) return 'common.duplicateKey'
+    seen.add(normalized)
+  }
+  return ''
 })
+registerKeyValidation(validationError)
+defineExpose({ validationError })
 
 watch(
   () => props.modelValue,
   (val) => {
-    if (duplicateKeys.value || JSON.stringify(Object.fromEntries(entries.value)) !== JSON.stringify(val)) {
+    if (
+      validationError.value ||
+      JSON.stringify(Object.fromEntries(entries.value)) !== JSON.stringify(val)
+    ) {
       entries.value = Object.entries(val).map(([k, v]) => [k, String(v ?? '')])
     }
   },
@@ -47,7 +66,7 @@ watch(
 )
 
 const emitUpdate = () => {
-  if (duplicateKeys.value) return
+  if (validationError.value) return
   const obj = Object.fromEntries(entries.value)
   if (JSON.stringify(obj) === JSON.stringify(props.modelValue)) return
   emit('update:modelValue', obj)
@@ -85,7 +104,7 @@ const emitUpdate = () => {
         @click="handleDel(i)"
       />
     </div>
-    <span v-if="duplicateKeys" role="alert" class="text-danger">{{ $t('common.duplicateKey') }}</span>
+    <span v-if="validationError" role="alert" class="text-danger">{{ $t(validationError) }}</span>
     <Button type="normal" size="small" icon="add" :aria-label="$t('common.add')" @click="handleAdd">
       {{ $t('common.add') }}
     </Button>

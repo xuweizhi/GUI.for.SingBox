@@ -35,10 +35,10 @@ const mountEditor = () => {
   return mount(ProxiesView, {
     props: { sub },
     global: {
-      config: { warnHandler: () => {} },
       provide: { cancel: vi.fn(), submit: vi.fn() },
       directives: { menu: {} },
       stubs: {
+        Switch: true,
         Card: { template: '<section><slot name="extra" /><slot /></section>' },
         Dropdown: { template: '<div><slot name="overlay" :close="() => {}"/></div>' },
         Modal: {
@@ -47,7 +47,7 @@ const mountEditor = () => {
         },
         Button: { template: '<button><slot /></button>' },
         Input: {
-          props: ['modelValue'],
+          props: ['modelValue', 'size'],
           template:
             '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)"/>',
         },

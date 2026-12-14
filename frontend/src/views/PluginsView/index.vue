@@ -7,6 +7,7 @@ import { DraggableOptions } from '@/constant/app'
 import { PluginTriggerEvent, PluginTrigger, View } from '@/enums/app'
 import { usePluginsStore, useAppSettingsStore } from '@/stores'
 import { confirm, debounce, message, deepClone, modal } from '@/utils'
+import { reportUpdates } from '@/utils/batchFeedback'
 
 import ResourceActions from '@/components/_common/ResourceActions.vue'
 import ResourcePageShell from '@/components/_common/ResourcePageShell.vue'
@@ -121,10 +122,7 @@ const handleUpdatePlugins = async () => {
   if (updatingAll.value || pluginsStore.plugins.some((item) => item.updating)) return
   updatingAll.value = true
   try {
-    const results = await pluginsStore.updatePlugins()
-    const failures = results.filter((item) => !item.ok)
-    if (failures.length) throw new Error(failures.map((item) => item.result).join('\n'))
-    message.success('common.success')
+    reportUpdates(await pluginsStore.updatePlugins())
   } catch (error: any) {
     console.error('handleUpdatePlugins: ', error)
     message.error(error)

@@ -7,6 +7,7 @@ import { DraggableOptions } from '@/constant/app'
 import { DefaultCoreConfig } from '@/constant/kernel'
 import { Branch } from '@/enums/app'
 import { useFormDraft } from '@/hooks/useFormDraft'
+import { useKeyValidation } from '@/hooks/useKeyValidation'
 import { useAppSettingsStore, useKernelApiStore } from '@/stores'
 import { deepClone, message, processMagicVariables } from '@/utils'
 
@@ -36,9 +37,23 @@ const source = props.isAlpha ? appSettings.app.kernel.alpha : appSettings.app.ke
 const model = ref(deepClone(source))
 const { isDirty } = useFormDraft(() => model.value)
 
-const handleSave = () => {
+const keyError = useKeyValidation()
+const handleSave = async () => {
+  const error = keyError()
+  if (error) {
+    activeKey.value = 'env'
+    message.error(t(error))
+    return
+  }
   const changed = isDirty()
-  Object.assign(source, deepClone(model.value))
+  const target = props.isAlpha ? appSettings.app.kernel.alpha : appSettings.app.kernel.main
+  Object.assign(target, deepClone(model.value))
+  try {
+    await appSettings.flushSettings()
+  } catch (error) {
+    message.error(error)
+    return
+  }
   if (
     changed &&
     kernelApiStore.running &&
@@ -113,7 +128,7 @@ defineExpose({ modalSlots })
             </div>
           </div>
         </Card>
-        <KeyValueEditor v-model="model.env" class="mt-16" />
+        <KeyValueEditor v-model="model.env" kind="env" class="mt-16" />
       </template>
 
       <template #args>

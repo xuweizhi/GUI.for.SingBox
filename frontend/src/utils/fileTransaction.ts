@@ -73,8 +73,15 @@ export const writeFilesWithRollback = async (files: ConfigFileWrite[], ops: Conf
     }
   } catch (error) {
     const rollbackErrors: string[] = []
-    for (const snapshot of snapshots.slice(0, attempted).reverse()) {
+    for (let index = attempted - 1; index >= 0; index--) {
+      const snapshot = snapshots[index]!
       try {
+        // A failed call can have committed. Leave other writers' contents alone.
+        if (
+          !(await ops.exists(snapshot.path)) ||
+          (await ops.read(snapshot.path)) !== files[index]!.content
+        )
+          continue
         if (snapshot.content === undefined) await ops.remove(snapshot.path)
         else await ops.write(snapshot.path, snapshot.content)
       } catch (rollbackError) {

@@ -47,7 +47,7 @@ import { restoreProfile } from '@/utils/restorer'
 const createProfile = (): App.Profile => ({
   id: 'p-quick',
   name: 'Quick Test',
-  primary_proxy_outbound: 'Select',
+  primary_proxy_outbound: 'outbound-select',
   log: DefaultLog(),
   experimental: DefaultExperimental(),
   inbounds: DefaultInbounds(),
@@ -81,7 +81,7 @@ describe('quick rules & simplified profile rules', () => {
         type: RuleType.Domain,
         payload: 'app.example',
         service_dns_server_id: server.id,
-        outbound: 'Direct',
+        outbound: 'outbound-direct',
         enable: true,
       })
       const point = p.dns.rules.find((r) => r.type === RuleType.InsertionPoint)!
@@ -343,7 +343,11 @@ describe('quick rules & simplified profile rules', () => {
     }
     const config = await generateConfig(profile, configOptions)
     const edited = JSON.parse(JSON.stringify(config))
-    edited.route.rules.push({ domain: 'manual-edit.example', action: 'route', outbound: 'Direct' })
+    edited.route.rules.push({
+      domain: 'manual-edit.example',
+      action: 'route',
+      outbound: profile.outbounds.find((o) => o.role === 'direct')!.tag,
+    })
 
     const restored = restoreProfile(edited, profile.name, {
       profile,

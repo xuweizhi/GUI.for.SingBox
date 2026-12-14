@@ -12,6 +12,7 @@ import {
 import { RequestProxyMode } from '@/enums/app'
 import { useBool } from '@/hooks'
 import { useFormDraft } from '@/hooks/useFormDraft'
+import { useKeyValidation } from '@/hooks/useKeyValidation'
 import { useAppSettingsStore, useSubscribesStore } from '@/stores'
 import { nodeEditorReader } from '@/stores/resourceVersions'
 import {
@@ -99,8 +100,15 @@ const showProxyTest = computed(() => {
 const handleCancel = inject('cancel') as any
 const handleSubmit = inject('submit') as any
 
+const keyError = useKeyValidation()
 const handleSave = async () => {
   if (loading.value) return
+  const error = keyError()
+  if (error) {
+    showMore.value = true
+    message.error(t(error))
+    return
+  }
   if (props.id && !isDirty()) return handleSubmit()
   errorField.value = ''
 
@@ -535,14 +543,14 @@ defineExpose({ modalSlots })
             class="form-item"
           >
             {{ t('subscribe.header.request') }}
-            <KeyValueEditor v-model="sub.header.request" />
+            <KeyValueEditor v-model="sub.header.request" kind="header" />
           </div>
           <div
             :class="{ 'items-start': Object.keys(sub.header.response).length !== 0 }"
             class="form-item"
           >
             {{ t('subscribe.header.response') }}
-            <KeyValueEditor v-model="sub.header.response" />
+            <KeyValueEditor v-model="sub.header.response" kind="header" />
           </div>
         </template>
       </template>

@@ -1,15 +1,11 @@
 import { type RouteRecordRaw } from 'vue-router'
 
-import HomeView from '@/views/HomeView/index.vue'
 import LoginView from '@/views/LoginView/index.vue'
-import NetCheckView from '@/views/NetCheckView/index.vue'
-import NodeGroupsView from '@/views/NodeGroupsView/index.vue'
-import PluginsView from '@/views/PluginsView/index.vue'
-import ProfilesView from '@/views/ProfilesView/index.vue'
-import RulesetsView from '@/views/RulesetsView/index.vue'
-import ScheduledTasksView from '@/views/ScheduledTasksView/index.vue'
-import SettingsView from '@/views/SettingsView/index.vue'
-import SubscribesView from '@/views/SubscribesView/index.vue'
+
+const profileStep = (value: unknown) => {
+  const step = typeof value === 'string' ? Number(value) : NaN
+  return Number.isInteger(step) && step >= 1 && step <= 6 ? step : 1
+}
 
 const routes: RouteRecordRaw[] = [
   {
@@ -25,7 +21,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/',
     name: 'Overview',
-    component: HomeView,
+    component: () => import('@/views/HomeView/index.vue'),
     meta: {
       name: 'router.overview',
       layout: 'fill',
@@ -61,7 +57,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/netcheck',
     name: 'NetCheck',
-    component: NetCheckView,
+    component: () => import('@/views/NetCheckView/index.vue'),
     meta: {
       name: 'router.netcheck',
       icon: 'speedTest',
@@ -71,7 +67,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/profiles',
     name: 'Profiles',
-    component: ProfilesView,
+    component: () => import('@/views/ProfilesView/index.vue'),
     meta: {
       name: 'router.profiles',
       icon: 'profiles',
@@ -81,6 +77,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/profiles/new',
     name: 'NewProfile',
+    props: (route) => ({ step: profileStep(route.query.step) }),
     component: () => import('@/views/ProfilesView/components/ProfileForm.vue'),
     meta: { name: 'router.profiles', hidden: true, layout: 'fill', fluid: true },
   },
@@ -88,13 +85,13 @@ const routes: RouteRecordRaw[] = [
     path: '/profiles/:id/edit',
     name: 'EditProfile',
     component: () => import('@/views/ProfilesView/components/ProfileForm.vue'),
-    props: (route) => ({ id: String(route.params.id), step: Number(route.query.step) || 1 }),
+    props: (route) => ({ id: String(route.params.id), step: profileStep(route.query.step) }),
     meta: { name: 'router.profiles', hidden: true, layout: 'fill', fluid: true },
   },
   {
     path: '/subscriptions',
     name: 'Subscriptions',
-    component: SubscribesView,
+    component: () => import('@/views/SubscribesView/index.vue'),
     meta: {
       name: 'router.subscriptions',
       icon: 'subscriptions',
@@ -104,7 +101,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/node-groups',
     name: 'NodeGroups',
-    component: NodeGroupsView,
+    component: () => import('@/views/NodeGroupsView/index.vue'),
     meta: {
       name: 'router.nodeGroups',
       icon: 'folder',
@@ -114,7 +111,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/rulesets',
     name: 'Rulesets',
-    component: RulesetsView,
+    component: () => import('@/views/RulesetsView/index.vue'),
     meta: {
       name: 'router.rulesets',
       icon: 'rulesets',
@@ -124,7 +121,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/plugins',
     name: 'Plugins',
-    component: PluginsView,
+    component: () => import('@/views/PluginsView/index.vue'),
     meta: {
       name: 'router.plugins',
       icon: 'plugins',
@@ -134,7 +131,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/scheduledtasks',
     name: 'ScheduledTasks',
-    component: ScheduledTasksView,
+    component: () => import('@/views/ScheduledTasksView/index.vue'),
     meta: {
       name: 'router.scheduledtasks',
       icon: 'scheduledTasks',
@@ -144,7 +141,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/settings',
     name: 'Settings',
-    component: SettingsView,
+    component: () => import('@/views/SettingsView/index.vue'),
     meta: {
       name: 'router.settings',
       icon: 'settings2',

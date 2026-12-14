@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, useSlots, type Component } from 'vue'
+import { computed, nextTick, onUnmounted, ref, useSlots, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 type TabItemType = {
@@ -28,14 +28,27 @@ const { t } = useI18n()
 const slots = useSlots()
 
 const isTop = computed(() => props.tabPosition === 'top')
+const compact = window.matchMedia?.('(max-width: 640px)')
+const narrow = ref(compact?.matches ?? false)
+const horizontal = computed(() => isTop.value || narrow.value)
+const tablist = ref<HTMLElement>()
+const onResize = (event: MediaQueryListEvent) => {
+  narrow.value = event.matches
+  void nextTick(() => {
+    const active = tablist.value?.querySelector<HTMLElement>('[aria-selected="true"]')
+    active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  })
+}
+compact?.addEventListener?.('change', onResize)
+onUnmounted(() => compact?.removeEventListener?.('change', onResize))
 
 const handleChange = (key: string) => emits('update:activeKey', key)
 
 const handleTabKeydown = (event: KeyboardEvent, index: number) => {
   const count = props.items.length
   if (!count) return
-  const prevKey = isTop.value ? 'ArrowLeft' : 'ArrowUp'
-  const nextKey = isTop.value ? 'ArrowRight' : 'ArrowDown'
+  const prevKey = horizontal.value ? 'ArrowLeft' : 'ArrowUp'
+  const nextKey = horizontal.value ? 'ArrowRight' : 'ArrowDown'
   let nextIndex = -1
   if (event.key === nextKey) nextIndex = (index + 1) % count
   else if (event.key === prevKey) nextIndex = (index - 1 + count) % count
@@ -46,8 +59,7 @@ const handleTabKeydown = (event: KeyboardEvent, index: number) => {
   const target = props.items[nextIndex]
   if (!target) return
   handleChange(target.key)
-  const tablist = (event.currentTarget as HTMLElement | null)?.closest('[role="tablist"]')
-  const buttons = tablist?.querySelectorAll<HTMLElement>('[role="tab"]')
+  const buttons = tablist.value?.querySelectorAll<HTMLElement>('[role="tab"]')
   buttons?.[nextIndex]?.focus()
 }
 
@@ -73,8 +85,9 @@ const currentComponent = computed(() => {
       class="gui-tabs-rail flex shrink-0"
     >
       <div
+        ref="tablist"
         role="tablist"
-        :aria-orientation="isTop ? 'horizontal' : 'vertical'"
+        :aria-orientation="horizontal ? 'horizontal' : 'vertical'"
         :class="{ 'gui-tabs-tab--top': isTop, 'gui-tabs-tab--left flex-col': !isTop }"
         class="gui-tabs-tab flex gap-4"
       >
@@ -82,6 +95,7 @@ const currentComponent = computed(() => {
           v-for="(tab, index) in items"
           :key="tab.key"
           role="tab"
+          :tabindex="isActive(tab) ? 0 : -1"
           :aria-selected="isActive(tab)"
           :type="isActive(tab) ? 'link' : 'text'"
           :class="{ 'is-active': isActive(tab) }"

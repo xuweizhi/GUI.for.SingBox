@@ -51,13 +51,19 @@ vi.mock('@/bridge', () => ({
 vi.mock('@/constant/profile', () => ({ DefaultInboundMixed: vi.fn() }))
 vi.mock('@/stores', () => ({
   useAppSettingsStore: () => ({
+    getRevision: () => 'missing',
+    flushSettings: vi.fn().mockResolvedValue(undefined),
     app: {
       autoRestartKernel: mocks.autoRestart,
       autoStartKernel: mocks.autoStart,
       kernel: { profile: 'profile', branch: 'Main' },
     },
   }),
-  useProfilesStore: () => ({ currentProfile: mocks.profile, getProfileById: () => mocks.profile }),
+  useProfilesStore: () => ({
+    getRevision: () => 'missing',
+    currentProfile: mocks.profile,
+    getProfileById: () => mocks.profile,
+  }),
   useNodeGroupsStore: () => ({ nodeGroups: mocks.groups }),
   useSubscribesStore: () => ({ subscribes: [] }),
   useRulesetsStore: () => ({ rulesets: [] }),
@@ -90,7 +96,14 @@ vi.mock('@/utils', () => ({
 }))
 
 import { destroyWebsocket, getConfigs, initWebsocket } from '@/api/kernel'
-import { CoreApplySnapshot, FileExists, FindOwnedCore, StopOwnedCore, ReadFile } from '@/bridge'
+import {
+  CoreApplySnapshot,
+  FileExists,
+  FindOwnedCore,
+  StopOwnedCore,
+  ReadFile,
+  WriteFile,
+} from '@/bridge'
 import { CoreConfigStagedFilePath } from '@/constant/kernel'
 import { PluginTrigger } from '@/enums/app'
 import { useKernelApiStore } from '@/stores/kernelApi'
@@ -100,6 +113,8 @@ import { makeNodeCatalog, subscriptionNodeKey } from '@/utils/nodePreferences'
 describe('kernel staged configuration integration', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(FindOwnedCore).mockReset().mockResolvedValue(123)
+    vi.mocked(ReadFile).mockReset().mockResolvedValue('{}')
     mocks.autoStart = false
     mocks.autoRestart = false
     mocks.handlers.clear()
@@ -140,10 +155,11 @@ describe('kernel staged configuration integration', () => {
     mocks.generate.mockImplementation(
       async (_profile: App.Profile, beforeWrite: (config: unknown) => Promise<unknown>) => {
         await beforeWrite({ endpoints: [{ tag: 'Before plugin', type: 'wireguard' }] })
+        return makeNodeCatalog('{}', 'profile', new Map())
       },
     )
     mocks.beforeStart.mockImplementation(async (config: unknown) => config)
-    mocks.probe.mockResolvedValue(false)
+    mocks.probe.mockReset().mockResolvedValue(false)
     mocks.check.mockResolvedValue(undefined)
     mocks.apply.mockResolvedValue({ state: 'applied', pid: 234 })
     mocks.start.mockResolvedValue(123)
@@ -376,6 +392,7 @@ describe('kernel staged configuration integration', () => {
   })
 
   it('annotates the final plugin configuration while keeping the active config untouched on check failure', async () => {
+    vi.mocked(FindOwnedCore).mockResolvedValueOnce(0)
     mocks.beforeStart.mockResolvedValue({
       endpoints: [{ tag: 'After plugin', type: 'tailscale', auth_key: 'private-key' }],
     })
@@ -441,28 +458,60 @@ describe('kernel staged configuration integration', () => {
     expect(mocks.apply).toHaveBeenCalledOnce()
   })
 
-  it.each([true, false])(
-    'uses only profile-native entries during an inbound-setting restart (native=%s)',
-    async (hasNative) => {
-      if (!hasNative) delete mocks.profile.native
-      const store = useKernelApiStore()
-      await store.refreshConfig()
-      store.running = true
-      mocks.probe.mockResolvedValueOnce(false).mockResolvedValue(true)
+  it('edits only the installed inbound and keeps installed native endpoints, DNS and rules', async () => {
+    const installed = {
+      inbounds: [
+        {
+          type: 'http',
+          tag: 'http',
+          listen: '127.0.0.1',
+          listen_port: 8080,
+          tcp_keep_alive: '45s',
+        },
+      ],
+      endpoints: mocks.restored.native!.endpoints,
+      dns: { servers: mocks.restored.native!.dnsServers },
+      route: { rules: [{ domain: 'old.invalid' }] },
+    }
+    let text = JSON.stringify(installed)
+    vi.mocked(ReadFile).mockImplementation(async (path) =>
+      path.endsWith('node-identities.json') ? '' : text,
+    )
+    vi.mocked(WriteFile).mockImplementationOnce(async (_, value) => {
+      text = value
+      return ''
+    })
+    const store = useKernelApiStore()
+    await store.initCoreState()
+    store.needRestart = true
+    await store.updateConfig('http', 9090)
+    expect(JSON.parse(text)).toEqual({
+      ...installed,
+      inbounds: [{ ...installed.inbounds[0], listen_port: 9090 }],
+    })
+    expect(mocks.generate).not.toHaveBeenCalled()
+    expect(mocks.apply).toHaveBeenCalledOnce()
+    expect(StopOwnedCore).not.toHaveBeenCalled()
+    expect(store.needRestart).toBe(true)
+    expect(store.running).toBe(true)
+  })
 
-      await store.updateConfig('http', 9090)
+  it('never replaces files or stops an already owned core if its controller is unavailable', async () => {
+    vi.mocked(getConfigs).mockRejectedValueOnce(new Error('unreachable'))
+    const store = useKernelApiStore()
+    await store.startCore()
+    expect(store.running).toBe(true)
+    expect(store.controllerError).toBe(true)
+    expect(store.pid).toBe(123)
+    expect(mocks.generate).not.toHaveBeenCalled()
+    expect(mocks.start).not.toHaveBeenCalled()
+    expect(StopOwnedCore).not.toHaveBeenCalled()
+  })
 
-      const regeneratedProfile = mocks.generate.mock.calls[0]![0] as App.Profile
-      expect(regeneratedProfile.native).toEqual(mocks.profile.native)
-      expect(regeneratedProfile.native?.dnsServers).toBeUndefined()
-      expect(regeneratedProfile.inbounds[0]!.http!.listen.listen_port).toBe(9090)
-      expect(mocks.replace).toHaveBeenCalledOnce()
-      expect(store.running).toBe(true)
-    },
-  )
   it.each(['immediate', 'waiting', 'readiness', 'refresh'])(
     'rejects a core exit during %s and allows a clean retry',
     async (stage) => {
+      vi.mocked(FindOwnedCore).mockResolvedValue(0)
       let exit: (message: string) => Promise<void>
       mocks.start.mockImplementationOnce(async (...args: any[]) => {
         exit = args[3]
@@ -501,6 +550,7 @@ describe('kernel staged configuration integration', () => {
   )
 
   it('cleans up a failed final API initialization before retrying', async () => {
+    vi.mocked(FindOwnedCore).mockResolvedValue(0)
     mocks.probe.mockReset().mockResolvedValueOnce(false).mockResolvedValue(true)
     vi.mocked(getConfigs).mockRejectedValueOnce(new Error('connection refused'))
     const store = useKernelApiStore()
@@ -557,6 +607,7 @@ describe('kernel staged configuration integration', () => {
   })
 
   it('cleans up the spawned PID on readiness timeout and emits stop only once for a late exit', async () => {
+    vi.mocked(FindOwnedCore).mockResolvedValueOnce(0)
     let now = 0
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
     let exit: (message: string) => Promise<void>
@@ -564,7 +615,7 @@ describe('kernel staged configuration integration', () => {
       exit = args[3]
       return 123
     })
-    mocks.probe.mockResolvedValue(false)
+    mocks.probe.mockReset().mockResolvedValue(false)
     vi.mocked(sleep).mockImplementation(async () => {
       now = 31_000
     })
@@ -592,6 +643,7 @@ describe('kernel staged configuration integration', () => {
   })
 
   it('finishes a stop when the exit event is lost and ignores its late delivery', async () => {
+    vi.mocked(FindOwnedCore).mockResolvedValueOnce(0)
     const store = useKernelApiStore()
     mocks.probe.mockResolvedValueOnce(false).mockResolvedValue(true)
     await store.startCore()

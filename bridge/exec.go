@@ -75,6 +75,9 @@ func (a *App) ExecBackground(path string, args []string, outEvent string, endEve
 		coreStartMu.Lock()
 		defer coreStartMu.Unlock()
 		if pid := a.locateCore(path, args, pidPath); pid > 0 {
+			if options.requireNew {
+				return FlagResult{false, "a managed core is already running"}
+			}
 			if endEvent != "" {
 				watchExistingCoreExit(a, pid, endEvent, pidPath)
 			}
@@ -106,6 +109,13 @@ func (a *App) ExecBackground(path string, args []string, outEvent string, endEve
 		logPath = resolvePath(options.LogFile)
 		if lockedCoreStart && regexpCoreLogName.MatchString(filepath.Base(logPath)) {
 			logPath = logFilePath("core", time.Now())
+			// On filesystems without online rotation, archive a large file at
+			// a safe launch boundary, before the new process inherits it.
+			if info, statErr := os.Lstat(logPath); statErr == nil && info.Mode().IsRegular() && info.Size() >= coreLogRotateBytes && activeCoreLogPath() != logPath {
+				if err := os.Rename(logPath, logPath+"."+strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
+					log.Printf("Core log rotation deferred: %v", err)
+				}
+			}
 		}
 		if err := os.MkdirAll(filepath.Dir(logPath), os.ModePerm); err != nil {
 			return FlagResult{false, err.Error()}

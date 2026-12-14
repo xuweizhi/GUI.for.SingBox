@@ -24,10 +24,10 @@ jobs:
           check-latest: true
       - uses: pnpm/action-setup@v4
         with:
-          version: latest
+          version: 10.23.0
       - uses: actions/setup-node@v6
         with:
-          node-version: "latest"
+          node-version: "26.12.1"
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
       - name: Build WebUI
@@ -38,6 +38,15 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm lint:utilities
           pnpm build
+      - name: Run regression checks
+        if: matrix.arch == 'amd64'
+        run: |
+          node scripts/test-taskworker-paths.mjs
+          go vet ./...
+          go test ./...
+          (cd frontend && pnpm test && pnpm exec oxlint . && pnpm exec eslint .)
+          ./scripts/test-headless-systemd-service.sh
+          ./scripts/test-rebuild-restart-headless.sh
       - name: Build headless service
         env:
           GOOS: linux

@@ -11,6 +11,8 @@ import type {
   CoreApiWsDataMap,
 } from '@/types/kernel'
 
+import { runtimeController } from './runtimeController'
+
 type WsKey = keyof CoreApiWsDataMap
 type WsChannel<K extends WsKey> = {
   url: string
@@ -64,9 +66,8 @@ const resolveController = (controller: string, defaultPort: number) => {
 }
 
 const setupCoreApi = (protocol: 'http' | 'ws') => {
-  const { currentProfile: profile } = useProfilesStore()
-
-  const controller = profile?.experimental.clash_api.external_controller || '127.0.0.1:20123'
+  const api = runtimeController() ?? useProfilesStore().currentProfile?.experimental.clash_api
+  const controller = api?.external_controller || '127.0.0.1:20123'
   const { host, port } = resolveController(controller, 20123)
 
   const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
@@ -75,11 +76,7 @@ const setupCoreApi = (protocol: 'http' | 'ws') => {
     protocol === 'http'
       ? `${window.location.origin}/__webui/core/${controllerPath}`
       : `${wsProtocol}://${window.location.host}/__webui/core/ws/${controllerPath}`
-  let bearer = ''
-
-  if (profile) {
-    bearer = profile.experimental.clash_api.secret
-  }
+  const bearer = api?.secret || ''
 
   if (protocol === 'http') {
     request.base = base

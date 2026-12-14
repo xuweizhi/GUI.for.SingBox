@@ -1,8 +1,6 @@
 import { parse } from 'yaml'
 
-import { AbsolutePath, FileExists, ReadFile, RemoveFile, WriteFile } from '@/bridge'
-
-import { writeFilesWithRollback, type ConfigFileWrite } from './fileTransaction'
+import { AbsolutePath, ReleaseResourceCache } from '@/bridge'
 
 export const parseResourceList = <T>(data?: string): T[] => {
   const items = data ? parse(data) : null
@@ -35,15 +33,6 @@ export async function removeUnusedResourceCache(
   const candidate = await AbsolutePath(resource.path)
   const references = await Promise.all([...new Set(paths.filter(Boolean))].map(AbsolutePath))
   if (!references.some((path) => path.toLowerCase() === candidate.toLowerCase())) {
-    await RemoveFile(resource.path)
+    await ReleaseResourceCache(resource.path, '', resource.type === 'File' ? resource.url : '')
   }
 }
-
-/** Must be called inside withConfigMutation; does not recursively acquire the lock. */
-export const persistConfigFiles = (files: ConfigFileWrite[]) =>
-  writeFilesWithRollback(files, {
-    exists: FileExists,
-    read: ReadFile,
-    write: WriteFile,
-    remove: RemoveFile,
-  })

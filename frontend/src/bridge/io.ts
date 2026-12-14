@@ -3,6 +3,8 @@ import * as Bridge from '@/bridge/browser/go/bridge/App'
 interface IOOptions {
   Mode?: 'Binary' | 'Text'
   Range?: string
+  SourceStage?: string
+  SourceDigest?: string
   ExpectedSHA256?: string
   ExpectedRevisions?: Record<string, string>
   Related?: { path: string; content: string; stage?: string; digest?: string }[]
@@ -35,6 +37,9 @@ export const MoveFile = async (source: string, target: string) => {
   }
   return data
 }
+
+export const ReleaseResourceCache = (path: string, digest = '', localSource = '') =>
+  Bridge.ReleaseResourceCache(path, digest, localSource)
 
 export const RemoveFile = async (path: string) => {
   const { flag, data } = await Bridge.RemoveFile(path)
@@ -94,7 +99,7 @@ export const ReadDir = async (path: string) => {
     .filter((v) => v)
     .map((v) => {
       const [name, size, isDir] = v.split(',') as [string, string, string]
-      return { name, size: Number(size), isDir: isDir === 'true' }
+      return { name: decodeURIComponent(name), size: Number(size), isDir: isDir === 'true' }
     })
 }
 

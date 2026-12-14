@@ -121,7 +121,7 @@ describe('native profile round-trip regressions', () => {
         { type: 'tun', tag: 'tun', address: '10.1.0.1/30', route_address: '10.0.0.0/8' },
         { type: 'mixed', tag: 'in', users: [{ username: 'alice' }] },
       ],
-      dns: { servers: [{ type: 'hosts', tag: 'hosts', path: '/etc/hosts' }] },
+      dns: { servers: [{ type: 'hosts', tag: 'hosts', path: '/etc/hosts' }, ...raw().dns.servers] },
     })
     const config = await gen(profile)
     expect(config.inbounds[0].address).toEqual(['10.1.0.1/30'])

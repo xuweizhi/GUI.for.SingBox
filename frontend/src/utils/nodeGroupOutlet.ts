@@ -1,5 +1,7 @@
 import { DefaultOutbound } from '@/constant/profile'
-import { Outbound, RuleAction } from '@/enums/kernel'
+import { Outbound } from '@/enums/kernel'
+
+import { outboundReferences } from './profileReferences'
 
 export type NodeGroupOutletBehavior = 'manual' | 'auto'
 
@@ -116,27 +118,7 @@ export const pruneUnusedNodeGroupOutlets = (
   let changed = true
   while (changed) {
     changed = false
-    const referenced = new Set<string>()
-    if (profile.primary_proxy_outbound) referenced.add(profile.primary_proxy_outbound)
-    if (profile.route.final) referenced.add(profile.route.final)
-    if (profile.experimental?.clash_api?.external_ui_download_detour) {
-      referenced.add(profile.experimental.clash_api.external_ui_download_detour)
-    }
-    profile.route.rules.forEach((rule) => {
-      if (rule.action === RuleAction.Route && rule.outbound) referenced.add(rule.outbound)
-    })
-    profile.route.rule_set.forEach((rs) => {
-      if (rs.download_detour) referenced.add(rs.download_detour)
-    })
-    profile.dns?.servers.forEach((server) => {
-      if (server.detour) referenced.add(server.detour)
-    })
-    profile.outbounds.forEach((outbound) => {
-      if (outbound.pre_proxy) referenced.add(outbound.pre_proxy)
-      outbound.outbounds.forEach((member) => {
-        if (member.type === 'Built-in') referenced.add(member.id)
-      })
-    })
+    const referenced = new Set(outboundReferences(profile).map((ref) => ref.id))
 
     for (let i = profile.outbounds.length - 1; i >= 0; i--) {
       const candidate = profile.outbounds[i]!

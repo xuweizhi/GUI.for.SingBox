@@ -3,11 +3,18 @@ import { defineStore } from 'pinia'
 import { reactive } from 'vue'
 
 import { FileExists, ReadFile, WriteFile, RemoveFile } from '@/bridge'
-import { NodeGroupsFilePath, SubscribesFilePath } from '@/constant/app'
+import {
+  NodeGroupsFilePath,
+  SubscribesFilePath,
+  RulesetsFilePath,
+  PluginsFilePath,
+} from '@/constant/app'
 
 import type { ConfigFileWrite } from '@/utils/fileTransaction'
 
 export const revisionOf = (raw?: string) => (raw === undefined ? 'missing' : sha256(raw).toString())
+
+export type ResourceSource = ConfigFileWrite & { revision: string; stage?: string; digest?: string }
 
 // Only absence is an empty resource. Never turn a failed read into permission to overwrite.
 export async function readOptionalText(path: string) {
@@ -31,6 +38,8 @@ export const useResourceVersions = defineStore('resourceVersions', () => {
   const versions = reactive<Record<string, string>>({
     [NodeGroupsFilePath]: 'missing',
     [SubscribesFilePath]: 'missing',
+    [RulesetsFilePath]: 'missing',
+    [PluginsFilePath]: 'missing',
   })
   const track = (path: string, raw?: string) => {
     if (Object.hasOwn(versions, path)) versions[path] = revisionOf(raw)
@@ -43,6 +52,25 @@ export const useResourceVersions = defineStore('resourceVersions', () => {
     })
     checkSession(active)
     track(path, content)
+    return result
+  }
+
+  // The bridge checks both revisions before touching either file and rolls
+  // back under the same lock. A lost response must never trigger an undo RPC.
+  const saveResource = async (metadata: ConfigFileWrite, source?: ResourceSource) => {
+    if (!source) return write(metadata.path, metadata.content)
+    const active = session
+    const revision = versions[metadata.path]
+    if (!revision) throw new Error('Missing metadata revision')
+    const result = await WriteFile(source.path, source.content, {
+      ExpectedSHA256: source.revision,
+      ExpectedRevisions: { [metadata.path]: revision },
+      Related: [metadata],
+      SourceStage: source.stage,
+      SourceDigest: source.digest,
+    })
+    checkSession(active)
+    track(metadata.path, metadata.content)
     return result
   }
 
@@ -101,7 +129,7 @@ export const useResourceVersions = defineStore('resourceVersions', () => {
       dependencies,
     )
   }
-  return { versions, track, write, persist, commit, endSession }
+  return { versions, track, write, saveResource, persist, commit, endSession }
 })
 
 export interface EditorSnapshot {
