@@ -277,7 +277,9 @@ func TestBackupSkipsTransientTempFiles(t *testing.T) {
 		"subscribes/sub.json":                 `[{"tag":"HK","type":"socks"}]`,
 		"subscribes/.sub.json.download-12345": "partial",
 		"rulesets/.rs.srs.tmp-67890":          "partial",
-		"rulesets/rs.json":                    `{"version":3,"rules":[]}`,
+		"rulesets/asset.update-2025.srs.update-" + strings.Repeat("d", 64): "pending",
+		"rulesets/rs.srs.update-" + strings.Repeat("A", 26):                "pending",
+		"rulesets/rs.json": `{"version":3,"rules":[]}`,
 	})
 	archive := backupTestArchive(t, root)
 	preview, err := stageBackup(archive, t.TempDir())

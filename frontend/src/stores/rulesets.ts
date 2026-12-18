@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
 import {
+  AbsolutePath,
   ReadFile,
   WriteFile,
   CopyFile,
@@ -13,7 +14,8 @@ import {
 } from '@/bridge'
 import { ProfilesFilePath, RulesetHubFilePath, RulesetsFilePath } from '@/constant/app'
 import { EmptyRuleSet } from '@/constant/kernel'
-import { RulesetFormat, RulesetType, RuleType } from '@/enums/kernel'
+import { RulesetFormat, RuleType } from '@/enums/kernel'
+import i18n from '@/lang'
 import {
   asyncPool,
   deepClone,
@@ -25,6 +27,7 @@ import {
   omitArray,
 } from '@/utils'
 import { withConfigMutation, parseResourceList } from '@/utils/configPersistence'
+import { rulesetDeletionImpact } from '@/utils/rulesetReferences'
 
 import { useProfilesStore } from './profiles'
 import {
@@ -164,7 +167,9 @@ export const useRulesetsStore = defineStore('rulesets', () => {
         }
         if (payload.process_path) {
           const target = getOrCreateRule('process_path')
-          target.process_path = [...new Set([target.process_path ?? [], payload.process_path].flat())]
+          target.process_path = [
+            ...new Set([target.process_path ?? [], payload.process_path].flat()),
+          ]
         }
       }
       await persistLocalRuleset(rule, JSON.stringify(data, null, 2), revisionOf(raw))
@@ -177,20 +182,19 @@ export const useRulesetsStore = defineStore('rulesets', () => {
       rulesets.value = next
     })
 
-  const deleteRuleset = (id: string) =>
+  const deletionVersion = () =>
+    JSON.stringify([useProfilesStore().getRevision(), resources.versions[RulesetsFilePath]])
+  const deleteRuleset = (id: string, expectedVersion?: string) =>
     withConfigMutation(async () => {
       if (!getRulesetById(id)) return
+      if (expectedVersion && expectedVersion !== deletionVersion())
+        throw new Error('Ruleset references changed')
       const next = rulesets.value.filter((item) => item.id !== id)
       const profiles = useProfilesStore()
       const affected: string[] = []
       const updated = profiles.profiles.map((profile) => {
-        const removed = new Set(
-          profile.route.rule_set
-            .filter(
-              (item) => item.type === RulesetType.Local && item.path === id && !item.native_path,
-            )
-            .map((item) => item.id),
-        )
+        const { removed, blocked } = rulesetDeletionImpact(profile, id)
+        if (blocked) throw new Error('Ruleset references require review · ' + profile.name)
         if (!removed.size) return profile
         affected.push(profile.id)
         const copy = deepClone(profile)
@@ -257,8 +261,13 @@ export const useRulesetsStore = defineStore('rulesets', () => {
           await Download(snapshot.url, temp)
           staged = true
         } else if (snapshot.type === 'File' && snapshot.url !== snapshot.path) {
-          await CopyFile(snapshot.url, temp)
-          staged = true
+          const [sourcePath, targetPath] = await Promise.all(
+            [snapshot.url, snapshot.path].map(AbsolutePath),
+          )
+          if (sourcePath !== targetPath) {
+            await CopyFile(snapshot.url, temp)
+            staged = true
+          }
         }
       }
       await withConfigMutation(async () => {
@@ -273,18 +282,14 @@ export const useRulesetsStore = defineStore('rulesets', () => {
         ) {
           throw new Error('Ruleset changed during update')
         }
-        if (
-          rule.format === RulesetFormat.Binary &&
-          rule.type === 'File' &&
-          rule.url === rule.path
-        ) {
-          // An empty or unreadable file is an error even when there's nothing to copy.
-          await ReadFile(rule.path, { Mode: 'Binary', Range: '0-0' })
-        }
         let count = rule.count
         let file: ResourceSource | undefined
         if (staged)
           file = { path: rule.path, content: '', revision, stage, digest: await FileSHA256(temp) }
+        else if (rule.format === RulesetFormat.Binary) {
+          if (rule.type !== 'File' || revision === 'missing') throw new Error('SRS_UNAVAILABLE')
+          file = { path: rule.path, content: '', revision, digest: revision }
+        }
         if (rule.format === RulesetFormat.Source) {
           let write = rule.type !== 'Manual' && rule.url !== rule.path
           if (rule.type === 'File') source = await ReadFile(rule.url)
@@ -314,6 +319,13 @@ export const useRulesetsStore = defineStore('rulesets', () => {
         eventBus.emit('rulesetChange', { id })
       })
       return `Ruleset [${rule.name}] updated successfully.`
+    } catch (error) {
+      const code = String(error instanceof Error ? error.message : error).match(
+        /\bSRS_(?:INVALID|CHANGED|UNAVAILABLE|LIMIT|ROLLBACK)\b/,
+      )?.[0]
+      if (code && snapshot.format === RulesetFormat.Binary)
+        throw new Error(i18n.global.t('rulesets.' + code))
+      throw error
     } finally {
       rule.updating = false
       const current = getRulesetById(id)
@@ -370,6 +382,7 @@ export const useRulesetsStore = defineStore('rulesets', () => {
     addRuleset,
     editRuleset,
     deleteRuleset,
+    deletionVersion,
     updateRuleset,
     updateRulesets,
     getRulesetById,

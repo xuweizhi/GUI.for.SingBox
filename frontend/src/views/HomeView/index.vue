@@ -7,6 +7,8 @@ import logo from '@/assets/logo'
 import { useAppSettingsStore, useKernelApiStore, useProfilesStore } from '@/stores'
 import { APP_TITLE, message, modal } from '@/utils'
 
+import ReviewSelectionButton from '@/components/_common/ReviewSelectionButton.vue'
+
 import ConnectionsController from './components/ConnectionsController.vue'
 import GroupsController from './components/GroupsController.vue'
 import KernelLogs from './components/KernelLogs.vue'
@@ -273,6 +275,14 @@ const onTabKeydown = (event: KeyboardEvent, index: number) => {
         <span>{{ t('home.overview.restart') }}...</span>
       </div>
 
+      <div
+        v-else-if="kernelApiStore.selectionPending"
+        role="status"
+        class="core-restarting-banner mb-10 flex items-center justify-between gap-8 rounded-8 px-12 py-8 text-12 shrink-0"
+      >
+        <span>{{ t('subscribes.apply.pendingNotice') }}</span
+        ><ReviewSelectionButton class="shrink-0" />
+      </div>
       <div v-if="showConsoleTabs" class="console-header flex flex-col gap-10 mb-14 shrink-0">
         <nav class="console-tabs" role="tablist" :aria-label="t('home.overview.workspace')">
           <button

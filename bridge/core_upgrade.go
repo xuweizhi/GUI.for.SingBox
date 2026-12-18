@@ -279,6 +279,9 @@ func verifyImage(ctx context.Context, path string, launch coreLaunch, check bool
 		if err != nil {
 			return "", err
 		}
+		if err := validateInstalledReferences(launch.Args); err != nil {
+			return "", err
+		}
 		if command(args...).Run() != nil {
 			return "", errors.New("check")
 		}

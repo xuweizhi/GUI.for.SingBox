@@ -15,6 +15,7 @@ export interface BatchReport {
   changedIds: string[]
 }
 export interface BatchRequest {
+  workflowToken?: string
   batchId: string
   revision: string
   items: {
@@ -76,4 +77,97 @@ export function batchFields(before: App.Subscription, after: App.Subscription) {
     fields[key] = after[key] ?? null
   }
   return fields
+}
+
+export function workflowEligible(
+  preview: import('@/bridge/app').WorkflowPreview,
+  items: App.Subscription[],
+  coreProxyAvailable = true,
+) {
+  const ids = new Set(items.filter((s) => !skipReason(s)).map((s) => s.id))
+  return preview.items
+    .filter(
+      (item) =>
+        item.executor !== 'blocked' &&
+        ids.has(item.id) &&
+        (item.requestMode !== 'kernel' || coreProxyAvailable),
+    )
+    .map((item) => item.id)
+}
+
+// The browser needs a positive acknowledgement from every selected source.
+// A lost response or a script side effect is never an automatic retry.
+export function webWorkflowResult(
+  preview: import('@/bridge/app').WorkflowPreview,
+  report: BatchReport,
+) {
+  const expected = new Set(preview.items.map((row) => row.id))
+  const exact =
+    expected.size === report.items.length &&
+    new Set(report.items.map((item) => item.id)).size === expected.size &&
+    report.items.every((item) => expected.has(item.id)) &&
+    report.changedIds.every((id) => expected.has(id))
+  const review =
+    !exact ||
+    report.items.some((i) =>
+      ['unknown', 'conflict', 'rollback', 'session'].includes(i.reason || ''),
+    )
+  const retry = review
+    ? []
+    : retryTargets(report).filter((id) => !preview.items.find((row) => row.id === id)?.script)
+  const complete =
+    !review &&
+    preview.executor === 'web' &&
+    report.items.every((row) => row.state === 'updated' || row.state === 'unchanged')
+  const changed = preview.items.filter((item) => report.changedIds.includes(item.id))
+  const apply =
+    complete &&
+    preview.application !== 'review' &&
+    preview.application !== 'save' &&
+    changed.length > 0 &&
+    changed.every((item) => item.afterUpdate !== 'save')
+  const tests = apply
+    ? changed.filter((item) => item.afterUpdate === 'apply-test').map((item) => item.id)
+    : []
+  return { retry, review, apply, tests }
+}
+
+export function workflowStatus(
+  preview: import('@/bridge/app').WorkflowPreview,
+  report: BatchReport,
+) {
+  if (webWorkflowResult(preview, report).review) return 'batch.review'
+  const saved = report.items.filter((row) => row.state === 'updated' || row.state === 'unchanged')
+  if (!saved.length)
+    return report.items.some((row) => row.state === 'failed')
+      ? 'subscribes.apply.allFailed'
+      : 'subscribes.apply.noTargets'
+  if (saved.length !== report.items.length) return 'batch.partial'
+  if (!report.changedIds.length) return 'workflow.unchanged'
+  return preview.application === 'save' ? 'workflow.saved' : 'workflow.pending'
+}
+
+export function subscriptionSummaryText(
+  summary: import('@/bridge/app').SubscriptionOutcome,
+  t: (key: string, values: number[]) => string,
+) {
+  const { code, counts, application } = summary
+  const label = (key: string, values: number[] = []) => t('subscribes.apply.' + key, values)
+  return [
+    code && label(code),
+    application?.reason && application.reason !== code && label(application.reason),
+    summary.commit !== 'unknown' &&
+      label('totals', [counts.saved, counts.failed, counts.skipped, counts.uncommitted]),
+    application?.selection && label(application.selection),
+    application?.tested || application?.failed || application?.skipped
+      ? label('checks', [
+          application.tested || 0,
+          application.failed || 0,
+          application.skipped || 0,
+        ])
+      : '',
+    summary.historyUnavailable && label('logUnavailable'),
+  ]
+    .filter(Boolean)
+    .join('\n')
 }

@@ -1,3 +1,5 @@
+import { transferCatalog } from '@/utils/selectorCatalog'
+
 import type {
   StatisticsOptions,
   StatisticsStatus,
@@ -41,7 +43,19 @@ export const ExecBackground = (
   arg3: string,
   arg4: string,
   arg5: Record<string, any>,
-) => flagResult('ExecBackground', [arg1, arg2, arg3, arg4, arg5])
+) =>
+  flagResult('ExecBackground', [
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5?.Candidate?.catalog
+      ? {
+          ...arg5,
+          Candidate: { ...arg5.Candidate, catalog: transferCatalog(arg5.Candidate.catalog) },
+        }
+      : arg5,
+  ])
 export const FileExists = (arg1: string) => flagResult('FileExists', [arg1])
 export const FileSHA256 = (arg1: string) => flagResult('FileSHA256', [arg1])
 export const GetStatisticsStatus = () => invokeBridge<StatisticsStatus>('GetStatisticsStatus')
@@ -60,6 +74,25 @@ export type CoreApplySnapshotData = {
   runtime: string
 }
 export const CoreApplySnapshot = () => invokeBridge<CoreApplySnapshotData>('CoreApplySnapshot')
+export const CoreSelectionStamp = () => invokeBridge<string>('CoreSelectionStamp')
+export type SelectorOrigin = { subscription?: string; via?: string[] }
+export type SelectionReview = {
+  token: string
+  groups: {
+    group: string
+    current: string
+    suggested?: string
+    reason: string
+    members: string[] | null
+    previous: string[]
+    origin?: SelectorOrigin
+    proposed?: SelectorOrigin
+  }[]
+}
+export type SelectionApproval = { token: string; choices: Record<string, string> }
+export const DiscardSelectionPreview = (operation: string, token: string) =>
+  invokeBridge<void>('DiscardSelectionPreview', [operation, token])
+
 export const ApplyCoreCandidate = (
   expected: CoreApplySnapshotData,
   operation: string,
@@ -67,9 +100,23 @@ export const ApplyCoreCandidate = (
   catalog: unknown,
   automatic = false,
   revisions?: Record<string, string>,
+  protection?: { subscription?: boolean; startSelection?: string; approval?: SelectionApproval },
 ) =>
-  invokeBridge<{ pid: number; state: 'applied' | 'restored' | 'unchanged' }>('ApplyCoreCandidate', [
-    { expected, operation, profile, catalog, automatic, revisions },
+  invokeBridge<{
+    pid: number
+    state: 'applied' | 'restored' | 'unchanged' | 'pending'
+    reason?: string
+    review?: SelectionReview
+  }>('ApplyCoreCandidate', [
+    {
+      expected,
+      operation,
+      profile,
+      catalog: transferCatalog(catalog),
+      automatic,
+      revisions,
+      ...protection,
+    },
   ])
 
 export const CoreStartTime = () => invokeBridge<number>('CoreStartTime', [])
@@ -203,7 +250,8 @@ export const GetRuntimeStatus = () =>
   }>('GetRuntimeStatus')
 export type Operation = {
   id: string
-  kind: 'nodeProbe' | 'scheduledSubscription' | 'coreUpgrade'
+  summary?: import('@/bridge/app').SubscriptionOutcome
+  kind: 'nodeProbe' | 'scheduledSubscription' | 'subscriptionWorkflow' | 'coreUpgrade'
   state: string
   phase: string
   revision: number
@@ -219,6 +267,74 @@ export const ListOperations = () =>
   invokeBridge<{ instance: string; revision: number; items: Operation[] }>('ListOperations')
 export const CancelOperation = (id: string) => invokeBridge<string>('CancelOperation', [id])
 export const GetOperation = (id: string) => invokeBridge<Operation>('GetOperation', [id])
+
+export type WorkflowMode = 'inherit' | 'none' | 'system' | 'kernel' | 'custom'
+export type WorkflowAction = 'save' | 'apply' | 'apply-test'
+export interface SubscriptionWorkflow {
+  id: string
+  name: string
+  subscriptionIds: string[]
+  requestMode: WorkflowMode
+  afterUpdate: WorkflowAction
+}
+export interface WorkflowList {
+  version: 1
+  revision: string
+  items: SubscriptionWorkflow[]
+}
+export interface WorkflowSource {
+  id: string
+  requestMode: Exclude<WorkflowMode, 'inherit'> | 'file' | ''
+  customProxySource?: 'subscription' | 'global'
+  afterUpdate: WorkflowAction
+  executor: 'server' | 'web' | 'blocked'
+  reason?: string
+  pending?: boolean
+  script?: boolean
+}
+export interface WorkflowPreview {
+  id: string
+  token?: string
+  expires?: number
+  subscriptionRevision: string
+  executor: WorkflowSource['executor']
+  application: 'save' | 'web' | 'server' | 'review'
+  items: WorkflowSource[]
+}
+export interface WorkflowResult {
+  workflowId: string
+  items: {
+    id: string
+    state: 'saved' | 'unchanged' | 'uncommitted' | 'failed'
+    retryable: boolean
+    changes?: {
+      added: number
+      changed: number
+      renamed: number
+      removed: number
+      dns: boolean
+      reordered: boolean
+    }
+  }[]
+}
+export const ListSubscriptionWorkflows = () =>
+  invokeBridge<WorkflowList>('ListSubscriptionWorkflows')
+export const SaveSubscriptionWorkflow = (item: SubscriptionWorkflow, revision: string) =>
+  invokeBridge<WorkflowList>('SaveSubscriptionWorkflow', [item, revision])
+export const DeleteSubscriptionWorkflow = (id: string, revision: string) =>
+  invokeBridge<WorkflowList>('DeleteSubscriptionWorkflow', [id, revision])
+export const PreviewSubscriptionWorkflow = (
+  id: string,
+  revision: string,
+  subscriptionIds?: string[],
+) =>
+  invokeBridge<WorkflowPreview>('PreviewSubscriptionWorkflow', [{ id, revision, subscriptionIds }])
+export const StartSubscriptionWorkflow = (token: string, requestId: string) =>
+  invokeBridge<string>('StartSubscriptionWorkflow', [token, requestId])
+export const ConfirmWebSubscriptionWorkflow = (token: string) =>
+  invokeBridge<boolean>('ConfirmWebSubscriptionWorkflow', [token])
+export const GetSubscriptionWorkflowResult = (id: string) =>
+  invokeBridge<WorkflowResult>('GetSubscriptionWorkflowResult', [id])
 
 export type ProbeKind = 'connect' | 'udp' | 'download'
 export type ProbeOptions = {

@@ -626,7 +626,10 @@ describe('subscription DNS, endpoints and chained strategies', () => {
     } as unknown as App.NodeGroup)
     profile.outbounds = [
       ...profile.outbounds,
-      strategy('region', [{ id: 'group', type: 'NodeGroup', tag: 'group' }]),
+      {
+        ...strategy('region', [{ id: 'group', type: 'NodeGroup', tag: 'group' }]),
+        type: 'selector',
+      },
     ]
     profile.route.rules.unshift({
       ...DefaultRouteRule(),
@@ -652,6 +655,16 @@ describe('subscription DNS, endpoints and chained strategies', () => {
     const actual = await generateForWorker(input)
     expect(actual).toMatchObject(expected)
     expect(actual.dependencies).toEqual(['fixture'])
+    expect(actual.catalog.subscriptionDependencies).toEqual(actual.dependencies)
+    const catalog = actual.catalog
+    if (catalog.selectionVersion !== 2) throw new Error('Missing selector table')
+    const region = catalog.selectors.find((group) => group.tag === 'region')
+    expect(region?.memberIds.map((id) => catalog.selectorMembers[id - 1])).toContainEqual(
+      expect.objectContaining({
+        tag: 'backup',
+        key: JSON.stringify(['subscription', 'fixture', 'fixture-1']),
+      }),
+    )
     expect(actual.catalog.nodes.some(([name]) => name === 'backup')).toBe(true)
     if (existsSync('dist/taskworker/generation.mjs')) {
       const compiled = execFileSync(

@@ -9,24 +9,28 @@ import (
 
 // App struct
 type App struct {
-	Ctx           context.Context
-	Headless      *HeadlessRuntime
-	TaskWorker    *scheduledTaskWorkerSupervisor
-	statistics    *statisticsService
-	lifecycle     sync.Mutex
-	upgrade       sync.Mutex
-	maintenance   sync.RWMutex
-	lastOperation string
-	lastApply     coreApplyResult
-	coreStartTime int64
-	coreProcess   *os.Process // Protected by coreStartMu; independent of exec.Cmd.Wait.
-	coreInputs    coreInputs  // Protected by coreStartMu, unknown for adopted processes.
-	workerOnce    sync.Once
-	startupOnce   sync.Once
-	opsOnce       sync.Once
-	ops           *operationRegistry
-	eventsOnce    sync.Once
-	events        *eventHub
+	Ctx              context.Context
+	Headless         *HeadlessRuntime
+	TaskWorker       *scheduledTaskWorkerSupervisor
+	statistics       *statisticsService
+	lifecycle        sync.Mutex
+	upgrade          sync.Mutex
+	maintenance      sync.RWMutex
+	lastOperation    string
+	lastApplyOwner   string
+	selectionTickets map[string]selectionTicket // guarded by lifecycle
+	lastApply        coreApplyResult
+	coreStartTime    int64
+	coreProcess      *os.Process // Protected by coreStartMu; independent of exec.Cmd.Wait.
+	coreInputs       coreInputs  // Protected by coreStartMu, unknown for adopted processes.
+	workerOnce       sync.Once
+	startupOnce      sync.Once
+	workflowMu       sync.Mutex
+	workflowPreviews map[string]workflowTicket
+	opsOnce          sync.Once
+	ops              *operationRegistry
+	eventsOnce       sync.Once
+	events           *eventHub
 }
 
 const RuntimeModeWebUI = "webui"

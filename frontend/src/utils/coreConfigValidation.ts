@@ -33,13 +33,26 @@ const compatibilityFailure =
 
 /** Add context only after the selected binary has rejected the staged configuration. */
 export const explainCoreConfigCheckError = (error: unknown, config: unknown): unknown => {
-  const message = typeof error === 'string'
-    ? error
-    : isRecord(error) && typeof error.message === 'string' ? error.message : ''
-  if (!message || /\b(?:permission denied|no such file or directory|file does not exist|access is denied)\b/i.test(message)) {
+  const message =
+    typeof error === 'string'
+      ? error
+      : isRecord(error) && typeof error.message === 'string'
+        ? error.message
+        : ''
+  if (
+    !message ||
+    /\b(?:permission denied|no such file or directory|file does not exist|access is denied)\b/i.test(
+      message,
+    )
+  ) {
     return error
   }
 
+  if (/\bdns_mode\b/i.test(message) && compatibilityFailure.test(message))
+    return new Error(
+      'The selected core does not support TUN dns_mode. Restore the core default or switch core versions.\n' +
+        message,
+    )
   const contexts: NodeContext[] = []
   const path = message.match(/\b(endpoints?|outbounds?)\s*\[\s*(\d+)\s*\]/i)
   const unsupported = compatibilityFailure.test(message)
@@ -48,13 +61,17 @@ export const explainCoreConfigCheckError = (error: unknown, config: unknown): un
     contexts.push(nodeContext(config, kind, Number(path[2])))
   } else if (unsupported) {
     const unknownEndpoints = /\bunknown field\s*[:=]?\s*["']endpoints["']/i.test(message)
-    const unknownType = message.match(/\b(?:unknown|unsupported|unrecognized)\s+(endpoint|outbound)\s+type\s*[:=]?\s*["']?([a-z0-9_-]+)/i)
+    const unknownType = message.match(
+      /\b(?:unknown|unsupported|unrecognized)\s+(endpoint|outbound)\s+type\s*[:=]?\s*["']?([a-z0-9_-]+)/i,
+    )
     for (const kind of ['endpoints', 'outbounds'] as const) {
       getNodes(config, kind).forEach((entry, index) => {
         if (!isRecord(entry) || typeof entry.type !== 'string') return
         const matchesType = unknownType
-          ? kind.startsWith(unknownType[1]!.toLowerCase()) && entry.type.toLowerCase() === unknownType[2]!.toLowerCase()
-          : /^[a-z][a-z0-9_-]{0,63}$/i.test(entry.type) && new RegExp(`\\b${entry.type}\\b`, 'i').test(message)
+          ? kind.startsWith(unknownType[1]!.toLowerCase()) &&
+            entry.type.toLowerCase() === unknownType[2]!.toLowerCase()
+          : /^[a-z][a-z0-9_-]{0,63}$/i.test(entry.type) &&
+            new RegExp(`\\b${entry.type}\\b`, 'i').test(message)
         if ((unknownEndpoints && kind === 'endpoints') || matchesType) {
           contexts.push(nodeContext(config, kind, index))
         }

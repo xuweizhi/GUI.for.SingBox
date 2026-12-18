@@ -1,10 +1,8 @@
 package bridge
 
 import (
-	"crypto/md5"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 )
 
@@ -46,7 +44,10 @@ func (a *App) startStagedCore(executable string, args []string, outEvent, endEve
 	if !operationPattern.MatchString(req.Operation) {
 		return result, errors.New("invalid operation")
 	}
-	path := resolvePath(headlessCoreConfigFilePath + ".staged-" + req.Operation)
+	if _, pending := a.selectionTickets[req.Operation]; pending {
+		return result, errors.New("candidate under review")
+	}
+	path := stagedConfig(req.Operation)
 	defer os.Remove(path)
 	if err := checkCoreRevisions(req.Revisions); err != nil {
 		return result, err
@@ -64,9 +65,14 @@ func (a *App) startStagedCore(executable string, args []string, outEvent, endEve
 	if err != nil {
 		return result, errors.New("candidate unavailable")
 	}
-	var catalog struct{ ConfigDigest, ProfileID string }
-	if json.Unmarshal(req.Catalog, &catalog) != nil || catalog.ConfigDigest != fmt.Sprintf("%x", md5.Sum(config)) || catalog.ProfileID == "" {
-		return result, errors.New("configuration catalog mismatch")
+	if !singleManagedConfig(args) {
+		return result, errExtraConfig
+	}
+	if err := validateRulesetReferences(config); err != nil {
+		return result, err
+	}
+	if _, err := candidateGraph(config, req.Catalog); err != nil {
+		return result, err
 	}
 	active := resolvePath(headlessCoreConfigFilePath)
 	files := []fileUpdate{}

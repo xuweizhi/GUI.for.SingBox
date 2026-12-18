@@ -1,5 +1,6 @@
 import { RequestProxyMode } from '@/enums/app'
 
+import { knownTunDNSMode, setTunDNSMode, tunDNSMode } from './inbounds'
 import { getOutboundRole, getPrimaryProxyOutbound } from './outboundPolicy'
 
 export const migrateProfiles = async (profiles: App.Profile[], save: () => Promise<string>) => {
@@ -12,6 +13,13 @@ export const migrateProfiles = async (profiles: App.Profile[], save: () => Promi
       delete cache.store_rdrc
       delete cache.rdrc_timeout
       needSync = true
+    }
+    for (const inbound of profile.inbounds ?? []) {
+      const mode = tunDNSMode(inbound)
+      if (inbound.tun && knownTunDNSMode(inbound.native?.dns_mode) && knownTunDNSMode(mode)) {
+        setTunDNSMode(inbound, mode)
+        needSync = true
+      }
     }
     profile.outbounds.forEach((outbound) => {
       if (typeof outbound.role === 'undefined') {

@@ -14,6 +14,7 @@ interface Preview {
   bytes: number
   counts: Record<string, number>
   external: string[]
+  workflowsAbsent?: boolean
 }
 
 type BusyAction =
@@ -194,11 +195,7 @@ const webdav = (upload: boolean) =>
     <Card :title="t('backup.history')">
       <div class="settings-row">
         <div>{{ t('backup.auto') }}</div>
-        <Switch
-          :model-value="auto"
-          :disabled="busy"
-          @update:model-value="toggle"
-        />
+        <Switch :model-value="auto" :disabled="busy" @update:model-value="toggle" />
       </div>
       <div v-if="history.length" class="flex flex-col items-start gap-4 pb-12">
         <div class="text-12 text-muted">{{ t('backup.clickSnapshotHint') }}</div>
@@ -285,6 +282,9 @@ const webdav = (upload: boolean) =>
             <strong>{{ count }}</strong>
           </div>
         </div>
+        <p v-if="preview.workflowsAbsent" role="alert" class="text-danger">
+          {{ t('backup.workflowsAbsent') }}
+        </p>
         <template v-if="preview.external.length">
           <p class="text-13 font-bold my-0">{{ t('backup.external') }}</p>
           <ul class="my-0 pl-16 text-12 font-mono">

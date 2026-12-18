@@ -173,7 +173,11 @@ const handleCloseMinimized = async (
       class="restart-pill shadow"
       @click="handleRestartCore"
     >
-      {{ $t('common.restartNeeded') }}
+      {{
+        $t(
+          kernelApiStore.selectionPending ? 'subscribes.apply.reviewApply' : 'common.restartNeeded',
+        )
+      }}
     </Button>
   </div>
 </template>

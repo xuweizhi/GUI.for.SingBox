@@ -7,6 +7,22 @@ import {
 
 import { sampleID } from '@/utils'
 
+export {
+  ListSubscriptionWorkflows,
+  SaveSubscriptionWorkflow,
+  DeleteSubscriptionWorkflow,
+  PreviewSubscriptionWorkflow,
+  StartSubscriptionWorkflow,
+  ConfirmWebSubscriptionWorkflow,
+  GetSubscriptionWorkflowResult,
+  type SubscriptionWorkflow,
+  type WorkflowAction,
+  type WorkflowList,
+  type WorkflowMode,
+  type WorkflowPreview,
+  type WorkflowResult,
+  type WorkflowSource,
+} from './browser/go/bridge/App'
 export const CommitSubscriptionBatch = Bridge.CommitSubscriptionBatch
 export const SubscriptionProbeTargets = Bridge.SubscriptionProbeTargets
 export const GetStatisticsStatus = Bridge.GetStatisticsStatus
@@ -54,6 +70,7 @@ export interface ScheduledTaskWorkerStatus {
 }
 
 export interface SubscriptionApplication {
+  selection?: 'confirmed' | 'preserved' | 'unknown'
   batch: string
   state: 'applied' | 'restored' | 'pending' | 'unchanged' | 'recoveryFailed'
   reason?: string
@@ -62,7 +79,25 @@ export interface SubscriptionApplication {
   skipped?: number
   errors?: Record<string, number>
 }
+export interface SubscriptionOutcome {
+  batchId: string
+  state: string
+  code?: string
+  commit: 'none' | 'saved' | 'aborted' | 'unknown'
+  counts: {
+    total: number
+    saved: number
+    unchanged: number
+    failed: number
+    skipped: number
+    uncommitted: number
+  }
+  application?: SubscriptionApplication
+  historyUnavailable?: boolean
+}
 export interface ScheduledTaskWorkerLogRecord {
+  operationId?: string
+  summary?: SubscriptionOutcome
   application?: SubscriptionApplication
   source?: 'backend' | 'frontend'
   type?: string
@@ -70,7 +105,14 @@ export interface ScheduledTaskWorkerLogRecord {
   name: string
   startTime: number
   endTime: number
-  result: { ok: boolean; result: string }[]
+  result: {
+    ok: boolean
+    result: string
+    id?: string
+    action?: string
+    uncommitted?: boolean
+    skipped?: boolean
+  }[]
 }
 
 export const GetScheduledTaskWorkerStatus = async (): Promise<ScheduledTaskWorkerStatus> => {
@@ -115,6 +157,12 @@ export const ReloadScheduledTaskWorker = async () => {
 
 export const RunScheduledTaskWorker = async (id: string) => {
   const { flag, data } = await Bridge.RunScheduledTaskWorker(id)
+  if (data?.startsWith('{')) {
+    // A partial subscription update also returns a complete, scoped result.
+    const record = JSON.parse(data) as ScheduledTaskWorkerLogRecord
+    if (record.id === id && record.operationId && record.summary && Array.isArray(record.result))
+      return record
+  }
   if (!flag) {
     throw data
   }

@@ -1,7 +1,7 @@
 type EventMap = {
   profileChange: { id: string; metadataOnly?: boolean; deferApply?: boolean }
-  subscriptionChange: { id: string }
-  subscriptionsChange: void | { ids: string[]; deferApply?: boolean }
+  subscriptionChange: { id: string; startSelection?: string }
+  subscriptionsChange: void | { ids: string[]; deferApply?: boolean; startSelection?: string }
   nodeGroupChange: { id: string }
   rulesetChange: { id: string }
   rulesetsChange: void

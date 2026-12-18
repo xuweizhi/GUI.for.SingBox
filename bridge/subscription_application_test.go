@@ -69,7 +69,7 @@ func exerciseSubscriptionApplication(t *testing.T, scenario string) {
 	}
 	addr := l.Addr().String()
 	l.Close()
-	profileText := fmt.Sprintf(`{"id":"test","name":"Test","script":{"code":"const onGenerate = async (config) => {\n  return config\n}"},"mixin":{"priority":"mixin","config":""},"log":{},"experimental":{"clash_api":{"external_controller":%q},"cache_file":{}},"inbounds":[],"outbounds":[{"type":"selector","id":"out","tag":"exit","outbounds":[{"id":"a","type":"Subscription"},{"id":"b","type":"Subscription"}]}],"route":{"final":"out","rule_set":[],"rules":[],"default_domain_resolver":{}},"dns":{"strategy":"default","servers":[],"rules":[]}}`, addr)
+	profileText := fmt.Sprintf(`{"id":"test","name":"Test","script":{"code":"const onGenerate = async (config) => {\n  return config\n}"},"mixin":{"priority":"mixin","config":""},"log":{},"experimental":{"clash_api":{"external_controller":%q},"cache_file":{}},"inbounds":[],"outbounds":[{"type":"selector","id":"out","tag":"exit","outbounds":[{"id":"direct","type":"Built-in"},{"id":"a","type":"Subscription"},{"id":"b","type":"Subscription"}]}],"route":{"final":"out","rule_set":[],"rules":[],"default_domain_resolver":{}},"dns":{"strategy":"default","servers":[],"rules":[]}}`, addr)
 	write(profilesFilePath, []byte("["+profileText+"]"))
 	write("data/user.yaml", []byte("kernel:\n  profile: test\n"))
 	var profile map[string]any

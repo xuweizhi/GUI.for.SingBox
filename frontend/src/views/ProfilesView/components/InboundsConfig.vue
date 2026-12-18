@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, ref } from 'vue'
+import { computed, ref, nextTick, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { DraggableOptions } from '@/constant/app'
@@ -10,9 +10,38 @@ import {
   DefaultInboundHttp,
   DefaultInboundSocks,
   DefaultInboundTun,
+  TunDNSModeOptions,
 } from '@/constant/profile'
 import { Inbound } from '@/enums/kernel'
-import { picker, sampleID } from '@/utils'
+import { picker, sampleID, message } from '@/utils'
+import {
+  knownTunDNSMode,
+  tunDNSMode,
+  setTunDNSMode,
+  tunSetFields,
+  tunSetOwner,
+  type TunSetField,
+} from '@/utils/inbounds'
+import { activeDnsHijacks } from '@/utils/managedRules'
+import { editInboundReference } from '@/utils/rulesetReferences'
+
+const props = defineProps<{ profile?: App.Profile }>()
+const emit = defineEmits<{ locate: [ruleId: string] }>()
+const hijacks = computed(() => activeDnsHijacks(props.profile?.route.rules || []))
+const inputVersion = ref(0)
+const rename = (inbound: App.Inbound, value: string) => {
+  try {
+    if (props.profile) editInboundReference(props.profile, inbound.id, value.trim())
+    else inbound.tag = value
+  } catch (error) {
+    inputVersion.value++
+    message.warn(
+      error instanceof Error && error.message === 'ambiguous'
+        ? 'logicalRules.ambiguous'
+        : 'logicalRules.inboundBlocked',
+    )
+  }
+}
 
 const model = defineModel<App.Profile['inbounds']>({ required: true })
 
@@ -30,6 +59,23 @@ const duplicateTags = computed(() => {
 })
 
 const expandedIds = ref(new Set<string>())
+const details = useTemplateRef<HTMLDetailsElement[]>('details')
+async function showInbound(id: string) {
+  expandedIds.value.add(id)
+  await nextTick()
+  const summary = details.value?.find((el) => el.dataset.inboundId === id)?.querySelector('summary')
+  summary?.focus()
+  summary?.scrollIntoView?.({ block: 'center' })
+}
+function setTags(inbound: App.Inbound, field: TunSetField) {
+  const value = tunSetOwner(inbound, field)?.[field]
+  return Array.isArray(value) ? value.map(String) : [String(value)]
+}
+function updateSetTags(inbound: App.Inbound, field: TunSetField, tags: string[]) {
+  const owner = tunSetOwner(inbound, field)
+  if (!owner) return
+  owner[field] = typeof owner[field] === 'string' && tags.length === 1 ? tags[0] : tags
+}
 const addInbound = (inbound: App.Profile['inbounds'][number]) => {
   model.value.unshift(inbound)
   expandedIds.value.add(inbound.id)
@@ -47,7 +93,12 @@ const inboundSummary = (inbound: App.Profile['inbounds'][number]) => {
   return parts.filter((part) => part !== undefined && part !== null && part !== '').join(' · ')
 }
 const handleDelete = (index: number) => {
-  model.value.splice(index, 1)
+  if (!props.profile) return model.value.splice(index, 1)
+  try {
+    editInboundReference(props.profile, model.value[index]!.id)
+  } catch {
+    message.warn('logicalRules.inboundBlocked')
+  }
 }
 
 const inbounds = [
@@ -118,7 +169,7 @@ const handleAdd = async () => {
   fns.forEach((fn) => fn())
 }
 
-defineExpose({ handleAdd })
+defineExpose({ handleAdd, showInbound })
 </script>
 
 <template>
@@ -154,6 +205,8 @@ defineExpose({ handleAdd })
           />
         </template>
         <details
+          ref="details"
+          :data-inbound-id="inbound.id"
           :open="expandedIds.has(inbound.id)"
           @toggle="onToggle(inbound.id, $event)"
         >
@@ -162,7 +215,12 @@ defineExpose({ handleAdd })
           </summary>
           <div class="form-item">
             {{ t('kernel.inbounds.tag') }}
-            <Input v-model="inbound.tag" />
+            <Input
+              :key="inputVersion"
+              :model-value="inbound.tag"
+              :model-modifiers="{ lazy: true }"
+              @change="rename(inbound, $event)"
+            />
             <span
               v-if="inbound.enable && duplicateTags.has(inbound.tag)"
               role="alert"
@@ -220,6 +278,29 @@ defineExpose({ handleAdd })
               <Radio v-model="inbound.tun.stack" :options="TunStackOptions" />
             </div>
             <div class="form-item">
+              {{ t('kernel.inbounds.tun.dnsMode') }}
+              <Select
+                v-if="tunDNSMode(inbound) === undefined || knownTunDNSMode(tunDNSMode(inbound))"
+                :model-value="String(tunDNSMode(inbound) ?? '')"
+                :options="TunDNSModeOptions"
+                @change="(value) => setTunDNSMode(inbound, value)"
+              />
+              <span v-else role="status">{{
+                t('kernel.inbounds.tun.unknownDNS', [String(tunDNSMode(inbound))])
+              }}</span>
+            </div>
+            <div v-if="hijacks.length" class="text-12 mb-8">
+              {{ t('kernel.inbounds.tun.hijackHint') }}
+              <Button
+                v-for="item in hijacks"
+                :key="item.id"
+                type="link"
+                size="small"
+                @click="emit('locate', item.id)"
+                >#{{ item.index + 1 }} hijack-dns</Button
+              >
+            </div>
+            <div class="form-item">
               {{ t('kernel.inbounds.tun.auto_route') }}
               <Switch v-model="inbound.tun.auto_route" />
             </div>
@@ -239,6 +320,18 @@ defineExpose({ handleAdd })
               {{ t('kernel.inbounds.tun.address') }}
               <InputList v-model="inbound.tun.address" />
             </div>
+            <template v-for="field in tunSetFields" :key="field">
+              <div
+                v-if="tunSetOwner(inbound, field)?.[field] !== undefined"
+                class="form-item items-start"
+              >
+                {{ t('kernel.inbounds.tun.' + field) }}
+                <InputList
+                  :model-value="setTags(inbound, field)"
+                  @update:model-value="(tags: string[]) => updateSetTags(inbound, field, tags)"
+                />
+              </div>
+            </template>
             <div :class="{ 'items-start': inbound.tun.route_address.length }" class="form-item">
               {{ t('kernel.inbounds.tun.route_address') }}
               <InputList v-model="inbound.tun.route_address" placeholder="0.0.0.0/1 ::1" />

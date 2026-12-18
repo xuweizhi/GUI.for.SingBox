@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { VueDraggable } from 'vue-draggable-plus'
 import { useI18n, I18nT } from 'vue-i18n'
+import { useRoute, useRouter } from 'vue-router'
 
 import { DraggableOptions } from '@/constant/app'
 import { View } from '@/enums/app'
@@ -15,6 +16,7 @@ import {
   previewCode,
   modal,
 } from '@/utils'
+import { subscriptionSummaryText } from '@/utils/subscriptionBatch'
 
 import ResourceActions from '@/components/_common/ResourceActions.vue'
 import ResourcePageShell from '@/components/_common/ResourcePageShell.vue'
@@ -29,10 +31,22 @@ const handleRunTaskNow = async (id: string) => {
   runningTasks.value.add(id)
   try {
     const log = await scheduledTasksStore.runScheduledTask(id)
+    if (log?.summary) {
+      const { state, historyUnavailable } = log.summary
+      const text = subscriptionSummaryText(log.summary, t)
+      if (state !== 'succeeded' || historyUnavailable) message.warn(text)
+      else message.success(text)
+      return
+    }
     const items = Array.isArray(log?.result) ? log.result : []
     const failed = items.filter((item: any) => item && item.ok === false)
     if (failed.length) {
-      message.warn(failed.map((item: any) => item.result).filter(Boolean).join('\n') || 'common.warning')
+      message.warn(
+        failed
+          .map((item: any) => item.result)
+          .filter(Boolean)
+          .join('\n') || 'common.warning',
+      )
     } else {
       message.success('common.success')
     }
@@ -105,7 +119,7 @@ const filteredTasks = computed(() => {
   return sort.value === 'name' ? records.sort((a, b) => a.name.localeCompare(b.name)) : records
 })
 
-const handleShowTaskLogs = (id?: string) => {
+const handleShowTaskLogs = (id?: string, operationId?: string) => {
   const m = modal({
     title: 'scheduledtasks.logs',
     cancelText: 'common.close',
@@ -114,8 +128,19 @@ const handleShowTaskLogs = (id?: string) => {
     width: '90',
     height: '90',
   })
-  m.setContent(ScheduledTasksLogs, { id }).open()
+  m.setContent(ScheduledTasksLogs, { id, operationId }).open()
 }
+const route = useRoute()
+const router = useRouter()
+watch(
+  () => route.query.operation,
+  (operation) => {
+    if (route.path !== '/scheduledtasks' || typeof operation !== 'string' || !operation) return
+    handleShowTaskLogs(undefined, operation)
+    void router.replace({ path: route.path, query: { ...route.query, operation: undefined } })
+  },
+  { immediate: true },
+)
 
 const handleShowTaskForm = (id?: string) => {
   const m = modal({

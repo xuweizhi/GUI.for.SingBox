@@ -67,6 +67,7 @@ declare global {
       udp_fragment: boolean
     }
     type OutboundType = 'direct' | 'block' | 'selector' | 'urltest'
+    type TunDNSMode = 'disabled' | 'native' | 'hijack'
     type TunStack = 'system' | 'gvisor' | 'mixed'
     type Network = 'tcp' | 'udp'
     type RuleSetType = 'inline' | 'local' | 'remote'
@@ -284,6 +285,7 @@ declare global {
 
     interface SubscriptionDiff {
       version: string
+      versionChanged?: boolean
       added: string[]
       removed: string[]
       renamed: string[]
@@ -463,6 +465,7 @@ declare global {
         users: string[]
       }
       tun?: {
+        dns_mode?: TunDNSMode
         interface_name: string
         address: string[]
         mtu: number

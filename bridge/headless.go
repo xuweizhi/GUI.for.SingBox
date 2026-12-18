@@ -132,7 +132,6 @@ func RunHeadless(ctx context.Context, assets embed.FS, app *App, options Headles
 	}
 
 	app.Ctx = ctx
-	defer app.operations().shutdown()
 	app.Headless = &HeadlessRuntime{
 		shutdown:   make(chan struct{}),
 		listenAddr: listener.Addr().String(),
@@ -140,6 +139,10 @@ func RunHeadless(ctx context.Context, assets embed.FS, app *App, options Headles
 	_, pendingUpgrade := os.Stat(resolvePath(upgradeJournal))
 	app.Headless.recoveredUpgrade = !os.IsNotExist(pendingUpgrade)
 	cleanupSubscriptionStage()
+	app.cleanupOrphanSelections()
+	maintenance.Go(func() { app.maintainSelectionTickets(lifetime) })
+	defer app.closeSelectionTickets()
+	defer app.operations().shutdown()
 	if handled, recoveryErr := app.recoverCoreState(); recoveryErr != nil {
 		log.Printf("Core recovery paused: %v", recoveryErr)
 	} else if !handled {
@@ -245,7 +248,7 @@ var errUnknownRPCMethod = errors.New("unknown RPC method")
 
 func rpcRequiresBackupLock(method string) bool {
 	switch method {
-	case "ListOperations", "GetOperation", "CancelOperation", "GetNodeProbeResult", "GetRuntimeStatus",
+	case "ListOperations", "GetOperation", "CancelOperation", "GetNodeProbeResult", "GetRuntimeStatus", "GetSubscriptionWorkflowResult",
 		"ListWebSessions", "RevokeWebSession", "RevokeOtherWebSessions", "GetCoreRelease",
 		"PrepareCoreUpgrade", "ApplyCoreUpgrade", "RollbackCoreUpgrade", "AbsolutePath",
 		"CoreStartTime",
@@ -283,7 +286,7 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 	switch req.Method {
 	case "GetCoreRelease", "GetCoreUpgradeStatus", "PrepareCoreUpgrade", "ApplyCoreUpgrade", "RollbackCoreUpgrade":
 		return a.upgradeRPC(req)
-	case "CopyFile", "Download", "Exec", "ExecBackground", "ApplyCoreCandidate", "StopOwnedCore",
+	case "CopyFile", "Download", "Exec", "ExecBackground", "ApplyCoreCandidate", "DiscardSelectionPreview", "StopOwnedCore",
 		"KillProcess", "MakeDir", "MoveFile", "CommitSubscriptionBatch", "RefreshSubscriptionUsage",
 		"UpdateSubscriptionSettings", "ReloadScheduledTaskWorker", "RemoveFile", "ReleaseResourceCache", "RestartApp",
 		"RunScheduledTaskWorker", "UnzipGZFile", "UnzipTarGZFile", "UnzipZIPFile", "WriteFile":
@@ -296,6 +299,10 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 		}
 	}
 	switch req.Method {
+	case "ListSubscriptionWorkflows", "SaveSubscriptionWorkflow", "DeleteSubscriptionWorkflow", "PreviewSubscriptionWorkflow", "StartSubscriptionWorkflow", "ConfirmWebSubscriptionWorkflow":
+		return a.workflowRPC(req)
+	case "GetSubscriptionWorkflowResult":
+		return a.operations().rpc(req)
 	case "StartNodeProbe", "GetNodeProbeResult", "GetProbeOptions":
 		return a.probeRPC(req)
 	case "ListOperations", "GetOperation", "CancelOperation":
@@ -414,15 +421,33 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 			}
 			return a.statistics.clear(confirmed, version)
 		}
+	case "CoreSelectionStamp":
+		if err := decodeRPCArgs(req.Args); err != nil {
+			return nil, err
+		}
+		return a.selectionStamp(), nil
 	case "CoreApplySnapshot":
 		if err := decodeRPCArgs(req.Args); err != nil {
 			return nil, err
 		}
 		return a.applySnapshot()
+	case "DiscardSelectionPreview":
+		var operation, token string
+		if err := decodeRPCArgs(req.Args, &operation, &token); err != nil {
+			return nil, err
+		}
+		if req.identity == nil {
+			return nil, errors.New("missing session")
+		}
+		return nil, a.discardSelectionPreview(req.identity.owner, operation, token)
 	case "ApplyCoreCandidate":
 		var candidate coreApplyRequest
 		if err := decodeRPCArgs(req.Args, &candidate); err != nil {
 			return nil, err
+		}
+		if req.identity != nil {
+			candidate.owner = req.identity.owner
+			candidate.session = req.identity.ctx
 		}
 		return a.applyCandidate(candidate)
 	case "CoreStartTime":
@@ -597,6 +622,9 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 		if err := decodeRPCArgs(req.Args, &batch); err != nil {
 			return nil, err
 		}
+		if batch.WorkflowToken != "" {
+			return a.commitWebWorkflow(req.identity, batch), nil
+		}
 		return commitSubscriptionBatch(batch), nil
 	case "RefreshSubscriptionUsage":
 		var id, proxy, userAgent string
@@ -736,6 +764,9 @@ func (a *App) dispatchRPCCall(req rpcRequest) (any, error) {
 		if err := decodeRPCArgs(req.Args, &filePath, &content, &options); err != nil {
 			return nil, err
 		}
+		if req.identity != nil {
+			return a.writeFileContext(req.identity.ctx, filePath, content, options), nil
+		}
 		return a.WriteFile(filePath, content, options), nil
 	default:
 		return nil, fmt.Errorf("%w: %s", errUnknownRPCMethod, req.Method)
@@ -833,6 +864,16 @@ func (a *App) handleCoreProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == http.MethodPut && strings.HasPrefix(targetURL.Path, "/proxies/") {
+		if !a.lifecycle.TryLock() {
+			http.Error(w, "core operation in progress", http.StatusConflict)
+			return
+		}
+		defer a.lifecycle.Unlock()
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), r.Body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

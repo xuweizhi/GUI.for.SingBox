@@ -7,6 +7,12 @@ import { onRuntimeEvent } from '@/bridge/browser/shared/webui'
 export const useOperationsStore = defineStore('operations', () => {
   const items = ref<Operation[]>([])
   const active = computed(() => items.value.filter((o) => !o.finishedAt))
+  const workflows = computed(() => items.value.filter((job) => job.kind === 'subscriptionWorkflow'))
+  const savedWorkflows = computed(() =>
+    workflows.value
+      .filter((job) => job.finishedAt && job.summary?.commit === 'saved')
+      .sort((a, b) => b.revision - a.revision),
+  )
   const lastUpgrade = computed(
     () =>
       items.value
@@ -32,7 +38,7 @@ export const useOperationsStore = defineStore('operations', () => {
       if (instance.value === result.instance && result.revision < revision) return
       instance.value = result.instance
       revision = result.revision
-      items.value = result.items
+      items.value = [...result.items]
       available.value = true
     } catch {
       if (generation === epoch) available.value = false
@@ -74,5 +80,16 @@ export const useOperationsStore = defineStore('operations', () => {
       await refresh()
     }
   }
-  return { items, active, lastUpgrade, instance, available, listen, refresh, cancel }
+  return {
+    items,
+    active,
+    lastUpgrade,
+    workflows,
+    savedWorkflows,
+    instance,
+    available,
+    listen,
+    refresh,
+    cancel,
+  }
 })

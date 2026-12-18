@@ -16,6 +16,7 @@ import {
 } from '@/bridge'
 import { ScheduledTasksFilePath } from '@/constant/app'
 import { ScheduledTasksType, PluginTriggerEvent, RequestProxyMode } from '@/enums/app'
+import i18n from '@/lang'
 import {
   useAppSettingsStore,
   useSubscribesStore,
@@ -28,12 +29,15 @@ import {
 import { eventBus, ignoredError, stringifyNoFolding } from '@/utils'
 import { parseResourceList, withConfigMutation } from '@/utils/configPersistence'
 import { EditConflict, equal } from '@/utils/mergeEdits'
+import { subscriptionSummaryText } from '@/utils/subscriptionBatch'
 
 import type { ScheduledTaskWorkerLogRecord, ScheduledTaskWorkerStatus } from '@/bridge'
 
 import { readOptionalText, revisionOf } from './resourceVersions'
 
 type ScheduledTaskLog = {
+  operationId?: string
+  summary?: ScheduledTaskWorkerLogRecord['summary']
   id: string
   name: string
   startTime: number
@@ -66,8 +70,14 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
   let ownershipRetryDelay = 1000
   let metadataRetry: ReturnType<typeof setTimeout> | undefined
   const logKey = (
-    record: Pick<ScheduledTaskWorkerLogRecord, 'id' | 'startTime' | 'endTime' | 'application'>,
-  ) => record.application?.batch || `${record.id}:${record.startTime}:${record.endTime}`
+    record: Pick<
+      ScheduledTaskWorkerLogRecord,
+      'id' | 'startTime' | 'endTime' | 'application' | 'operationId'
+    >,
+  ) =>
+    record.operationId ||
+    record.application?.batch ||
+    `${record.id}:${record.startTime}:${record.endTime}`
   const rememberLog = (key: string) => {
     seenLogs.add(key)
     if (seenLogs.size > 1000) seenLogs.delete(seenLogs.values().next().value!)
@@ -308,7 +318,9 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
                 const successes = record.result.filter((item) => item.ok).length
                 const failures = record.result.length - successes
                 const details = record.result.map((item) => String(item.result)).join('\n')
-                const content = `Successes: ${successes}; Failures: ${failures}.\n\n${details}`
+                const content = record.summary
+                  ? subscriptionSummaryText(record.summary, i18n.global.t)
+                  : `Successes: ${successes}; Failures: ${failures}.\n\n${details}`
                 void Notify(task.name, content).catch((error) => {
                   console.warn('Failed to show scheduled task notification:', error)
                 })
@@ -366,6 +378,20 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
 
     try {
       const result = await getTaskFn(task)()
+      if (
+        [
+          ScheduledTasksType.UpdateSubscription,
+          ScheduledTasksType.UpdateAllSubscription,
+          ScheduledTasksType.UpdateAllSubscriptionAndSyncOutboundRefs,
+        ].some((type) => type === task.type)
+      ) {
+        for (const item of result) {
+          if (!item.ok)
+            item.result = 'Subscription update failed. Check source and conversion settings.'
+          else if (typeof item.result === 'string' && item.result.startsWith('Subscription ['))
+            item.result = 'Subscription updated.'
+        }
+      }
       if (disposed || activeSession !== session) return
 
       const log = {
@@ -403,7 +429,8 @@ export const useScheduledTasksStore = defineStore('scheduledtasks', () => {
     if (!task) return
 
     if (isHandledByWorker(task)) {
-      await RunScheduledTaskWorker(id)
+      const run = await RunScheduledTaskWorker(id)
+      if (run && typeof run !== 'string') return run
       const logs = (await ignoredError(GetScheduledTaskWorkerLogs)) ?? []
       return logs.find((log) => log.id === id)
     }

@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { DraggableOptions } from '@/constant/app'
@@ -9,12 +9,21 @@ import { RulesetFormat, RulesetType } from '@/enums/kernel'
 import { useBool } from '@/hooks'
 import { useRulesetsStore } from '@/stores'
 import { deepClone, isValidJson, message } from '@/utils'
+import {
+  inspectRulesets,
+  draftRulesetChange,
+  type RulesetReference,
+} from '@/utils/rulesetReferences'
 
 interface Props {
+  route: App.Profile['route']
+  dns: App.Dns
+  inbounds?: App.Inbound[]
   outboundOptions: { label: string; value: string }[]
 }
 
-defineProps<Props>()
+const props = defineProps<Props>()
+const emit = defineEmits<{ locate: [ref: RulesetReference] }>()
 
 const model = defineModel<App.ProfileRuleSet[]>({ required: true })
 
@@ -25,7 +34,49 @@ const { t } = useI18n()
 const [showEditModal] = useBool(false)
 const rulesetsStore = useRulesetsStore()
 
+const deleting = ref(false)
+const replacement = ref('')
+let baseline = ''
+const version = () =>
+  JSON.stringify([props.route, props.dns, props.inbounds, rulesetsStore.rulesets])
+const current = computed(() => model.value.find((row) => row.id === fields.value.id))
+const impact = computed(() => inspectRulesets(props))
+const references = computed(() =>
+  impact.value.references.filter((r) => r.definitionId === current.value?.id && current.value),
+)
+const paths = computed(() => [
+  ...new Map(references.value.map((r) => [r.section + '-' + r.index, r])).values(),
+])
+const locate = (item: RulesetReference) => {
+  showEditModal.value = false
+  deleting.value = false
+  emit('locate', item)
+}
+const checkBaseline = () => {
+  if (version() === baseline) return true
+  message.warn('profileSimple.rulesetConflict')
+  return false
+}
+const applyEdit = (deletion: boolean) => {
+  if (!checkBaseline()) return false
+  if (deletion && references.value.length && !replacement.value) {
+    message.warn('profileSimple.rulesetReplacement')
+    return false
+  }
+  try {
+    draftRulesetChange(
+      props,
+      fields.value.id,
+      deletion ? { replaceWith: replacement.value } : { definition: deepClone(fields.value) },
+    ).apply()
+  } catch {
+    message.error('profileSimple.rulesetBlocked')
+    return false
+  }
+}
+
 const handleAdd = () => {
+  baseline = version()
   rulesetId = -1
   fields.value = DefaultRouteRuleset()
   showEditModal.value = true
@@ -51,31 +102,38 @@ const handleAddEnd = () => {
     message.error('kernel.route.rules.invalid')
     return false
   }
-  if (rulesetId !== -1) {
-    model.value[rulesetId] = fields.value
-  } else {
-    model.value.unshift(fields.value)
+  if (model.value.some((r) => r.tag === fields.value.tag && r.id !== fields.value.id)) {
+    message.warn(t('profileSimple.duplicateTag', [fields.value.tag, 'route.rule_set']))
+    return false
   }
+  if (rulesetId !== -1) return applyEdit(false)
+  if (!checkBaseline()) return false
+  model.value.unshift(deepClone(fields.value))
 }
 
 const handleEdit = (index: number) => {
+  baseline = version()
   rulesetId = index
   fields.value = deepClone(model.value[index]!)
   showEditModal.value = true
 }
 
 const handleDelete = (index: number) => {
-  model.value.splice(index, 1)
+  baseline = version()
+  fields.value = deepClone(model.value[index]!)
+  replacement.value = ''
+  deleting.value = true
 }
 
 const showLost = () => message.warn('kernel.route.rule_set.notFound')
 
 const hasLost = (ruleset: App.ProfileRuleSet) => {
-  if (ruleset.type !== RulesetType.Local) return false
+  if (ruleset.type !== RulesetType.Local || ruleset.native_path) return false
   return !rulesetsStore.getRulesetById(ruleset.path)
 }
 
 const handleUse = (ruleset: any) => {
+  delete fields.value.native_path
   fields.value.path = ruleset.id
   fields.value.tag = ruleset.name
   fields.value.format = ruleset.format
@@ -148,6 +206,27 @@ const handleUse = (ruleset: any) => {
     </div>
   </template>
 
+  <Modal v-model:open="deleting" title="common.delete" :on-ok="() => applyEdit(true)">
+    <p>{{ t('common.confirmDelete', [fields.tag]) }}</p>
+    <div v-if="impact.uncertain" role="alert">{{ t('profileSimple.rulesetBlocked') }}</div>
+    <template v-if="references.length">
+      <p>{{ t('profileSimple.rulesetReplacement') }}</p>
+      <Select
+        v-model="replacement"
+        :options="
+          model
+            .filter((row) => row.id !== fields.id)
+            .map((row) => ({ label: row.tag, value: row.id }))
+        "
+      />
+      <div class="flex flex-col gap-4">
+        <Button v-for="entry in references" :key="entry.path" type="link" @click="locate(entry)"
+          >{{ entry.path }} {{ entry.active ? '' : t('common.disabled') }}</Button
+        >
+      </div>
+    </template>
+  </Modal>
+
   <Modal
     v-model:open="showEditModal"
     :on-ok="handleAddEnd"
@@ -158,6 +237,24 @@ const handleUse = (ruleset: any) => {
       {{ t('kernel.route.rule_set.tag') }}
       <Input v-model="fields.tag" autofocus />
     </div>
+    <template v-if="current && current.tag !== fields.tag">
+      <p v-if="impact.uncertain" role="alert">{{ t('profileSimple.rulesetBlocked') }}</p>
+      <details v-else-if="paths.length" open>
+        <summary>
+          {{
+            t('profileSimple.rulesetRename', [
+              paths.filter((r) => r.section === 'route').length,
+              paths.filter((r) => r.section === 'dns').length,
+              paths.filter((r) => r.section === 'inbounds').length,
+              paths.filter((r) => !r.active).length,
+            ])
+          }}
+        </summary>
+        <div v-for="entry in references" :key="entry.path">
+          {{ entry.path }} {{ entry.active ? '' : t('common.disabled') }}
+        </div>
+      </details>
+    </template>
     <div class="form-item">
       {{ t('kernel.route.rule_set.type.name') }}
       <Radio v-model="fields.type" :options="RulesetTypeOptions" />

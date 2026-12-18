@@ -47,6 +47,11 @@ jobs:
           (cd frontend && pnpm test && pnpm exec oxlint . && pnpm exec eslint .)
           ./scripts/test-headless-systemd-service.sh
           ./scripts/test-rebuild-restart-headless.sh
+          if [[ -n "${SING_BOX_TEST_BINARIES:-}" ]]; then
+            ./scripts/test-sing-box-cores.sh
+          else
+            echo '::notice::No local sing-box binaries configured. Dual-core integration checks remain unverified. Run make test-cores with SING_BOX_TEST_BINARIES.'
+          fi
       - name: Build headless service
         env:
           GOOS: linux

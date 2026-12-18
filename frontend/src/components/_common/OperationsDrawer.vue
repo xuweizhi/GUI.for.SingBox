@@ -1,14 +1,75 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 
-import { useKernelApiStore } from '@/stores'
+import { useKernelApiStore, useSubscribesStore } from '@/stores'
 import { useOperationsStore } from '@/stores/operations'
+
+import SubscriptionResult from './SubscriptionResult.vue'
 const { t } = useI18n()
 const router = useRouter()
 const store = useOperationsStore()
 const kernel = useKernelApiStore()
+const subscriptions = useSubscribesStore()
+// Reconnect can deliver several completed jobs in one snapshot. A later
+// failure has no effect on saved revisions. Serialize reads and acknowledge
+// a revision only after both disk and runtime state have been reconciled.
+let instance = ''
+let synced = 0
+let restartPending = false
+const coreBusy = computed(
+  () => !!(kernel.coreStateLoading || kernel.starting || kernel.stopping || kernel.restarting),
+)
+let syncing = false
+let disposed = false
+let retry: ReturnType<typeof setTimeout> | undefined
+async function reconcileSaved() {
+  if (syncing || disposed) return
+  clearTimeout(retry)
+  syncing = true
+  try {
+    while (!disposed && !coreBusy.value) {
+      const current = store.instance
+      if (!current) break
+      if (instance !== current) {
+        // The new service can have no operation history left to replay.
+        restartPending = !!instance
+        instance = current
+        synced = 0
+      }
+      const [job, previous] = store.savedWorkflows
+      const revision = job?.revision ?? 0
+      if (!restartPending && revision <= synced) break
+      const isCurrent = () =>
+        !disposed &&
+        !coreBusy.value &&
+        store.instance === current &&
+        (store.savedWorkflows[0]?.revision ?? 0) <= revision
+      const changed = await subscriptions.reloadFromDisk({ isCurrent })
+      if (!isCurrent()) continue
+      const application = job?.summary?.application
+      const multiple = restartPending || (previous && previous.revision > synced)
+      if (!multiple && changed.length && application && application.state !== 'unchanged') {
+        await kernel.syncSubscriptionApplication(application, changed)
+      } else {
+        // A single summary cannot describe all changes made while disconnected.
+        await kernel.syncManagedCore(true)
+      }
+      if (isCurrent()) {
+        synced = revision
+        restartPending = false
+      }
+    }
+  } catch {
+    if (!disposed) retry = setTimeout(reconcileSaved, 6000)
+  } finally {
+    syncing = false
+  }
+}
+watch([() => store.instance, () => store.savedWorkflows, coreBusy], reconcileSaved, {
+  immediate: true,
+})
 watch(
   () => store.lastUpgrade?.id,
   (id) => {
@@ -20,7 +81,11 @@ let stop: (() => void) | undefined
 onMounted(() => {
   stop = store.listen()
 })
-onUnmounted(() => stop?.())
+onUnmounted(() => {
+  disposed = true
+  clearTimeout(retry)
+  stop?.()
+})
 function show() {
   open.value = true
   void store.refresh()
@@ -32,7 +97,10 @@ function details(id: string, kind: string) {
       ? { path: '/netcheck', query: { operation: id } }
       : kind === 'coreUpgrade'
         ? '/settings?tab=kernel'
-        : '/scheduledtasks',
+        : {
+            path: kind === 'subscriptionWorkflow' ? '/subscriptions' : '/scheduledtasks',
+            query: { operation: id },
+          },
   )
 }
 </script>
@@ -84,7 +152,8 @@ function details(id: string, kind: string) {
             >{{ new Date(job.startedAt).toLocaleString() }}
             {{ job.finishedAt ? ' – ' + new Date(job.finishedAt).toLocaleTimeString() : '' }}</small
           >
-          <span v-if="job.total"
+          <SubscriptionResult v-if="job.summary" :summary="job.summary" />
+          <span v-else-if="job.total"
             >{{ job.completed || 0 }} / {{ job.total }} ·
             {{ t('service.failures', [job.failed || 0]) }}</span
           >

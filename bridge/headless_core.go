@@ -45,6 +45,9 @@ func (a *App) startHeadlessCoreIfNeeded() error {
 		return nil
 	}
 
+	if err := validateInstalledReferences(spec.args); err != nil {
+		return fmt.Errorf("headless core auto-start skipped: %w", err)
+	}
 	result := a.ExecBackground(spec.path, spec.args, "", "", ExecOptions{
 		PidFile: headlessCorePidFilePath,
 		LogFile: logFilePath("core", time.Now()),

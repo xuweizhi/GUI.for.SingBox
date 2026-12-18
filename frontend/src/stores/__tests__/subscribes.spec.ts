@@ -149,6 +149,104 @@ describe('subscribes store', () => {
     const commit = () => vi.spyOn(browserBridge, 'CommitSubscriptionBatch')
     afterEach(() => vi.restoreAllMocks())
 
+    it.each([
+      ['global', RequestProxyMode.Global, 'global', '10001'],
+      ['legacy global', RequestProxyMode.Global, undefined, '10001'],
+      ['explicit custom', RequestProxyMode.Global, 'subscription', '10002'],
+      ['source custom', RequestProxyMode.Custom, 'subscription', '10002'],
+      ['no configured global', RequestProxyMode.Global, 'global', ''],
+    ] as const)('uses the previewed proxy scope for %s', async (_, mode, scope, expected) => {
+      const settings = useAppSettingsStore()
+      settings.app.requestProxyMode = RequestProxyMode.Custom
+      settings.app.customProxy = expected ? 'http://127.0.0.1:10001' : ''
+      const store = useSubscribesStore()
+      store.subscribes = [
+        {
+          ...subscription('a'),
+          requestProxyMode: mode,
+          customProxy: 'http://127.0.0.1:10002',
+          script: DefaultSubscribeScript,
+        },
+      ]
+      useResourceVersions().versions[SubscribesFilePath] = 'current'
+      const plan: browserBridge.WorkflowPreview = {
+        id: 'work',
+        executor: 'web',
+        application: 'save',
+        items: [
+          {
+            id: 'a',
+            requestMode: 'custom',
+            customProxySource: scope,
+            afterUpdate: 'save',
+            executor: 'web',
+          },
+        ],
+        token: 'confirmation',
+        subscriptionRevision: 'current',
+      }
+      vi.spyOn(browserBridge, 'ConfirmWebSubscriptionWorkflow').mockResolvedValue(true)
+      vi.spyOn(browserBridge, 'CoreSelectionStamp').mockResolvedValue('stamp')
+      const request = vi.mocked(Requests).mockReset()
+      if (expected) request.mockRejectedValueOnce(new Error('end after proxy selection'))
+      await store.updateSelected(['a'], undefined, undefined, undefined, plan)
+      if (expected) {
+        expect(request).toHaveBeenCalledTimes(1)
+        expect(request.mock.calls[0]![0].options?.Proxy).toEqual('http://127.0.0.1:' + expected)
+      } else expect(request).not.toHaveBeenCalled()
+      expect(store.subscribes[0]!.customProxy).toEqual('http://127.0.0.1:10002')
+    })
+
+    it.each([DefaultSubscribeScript, '', undefined])(
+      'binds a web-only preview once without restarting (script %s)',
+      async (script) => {
+        const store = useSubscribesStore()
+        store.subscribes = [{ ...file('a'), script } as App.Subscription, file('other')]
+        useResourceVersions().versions[SubscribesFilePath] = 'current'
+        const plan: browserBridge.WorkflowPreview = {
+          id: 'work',
+          executor: 'web',
+          application: 'save',
+          items: [{ id: 'a', requestMode: 'file', afterUpdate: 'save', executor: 'web' }],
+          token: 'confirmation',
+          subscriptionRevision: 'current',
+        }
+        const confirm = vi
+          .spyOn(browserBridge, 'ConfirmWebSubscriptionWorkflow')
+          .mockResolvedValue(true)
+        vi.spyOn(browserBridge, 'CoreSelectionStamp').mockResolvedValue('stamp')
+        const rpc = commit().mockResolvedValue({
+          ok: true,
+          revision: 'next',
+          diffs: { a: { ...diff('v1'), added: ['node'] } },
+        })
+        const update = (ids: string[]) =>
+          store.updateSelected(ids, undefined, undefined, undefined, plan)
+        await expect(update(['other'])).rejects.toThrow('workflowConflict')
+        expect(confirm).not.toHaveBeenCalled()
+        vi.mocked(ReadFile).mockImplementation(async (path) =>
+          path === 'a.json' ? body : undefined!,
+        )
+        const emit = vi.spyOn(eventBus, 'emit')
+        const result = await update(['a'])
+        expect(result.items[0]?.state).toBe('updated')
+        expect(confirm).toHaveBeenCalledExactlyOnceWith('confirmation')
+        expect(rpc).toHaveBeenCalledTimes(1)
+        expect(rpc.mock.calls[0]![0]).toMatchObject({
+          revision: 'current',
+          workflowToken: 'confirmation',
+          items: [{ id: 'a' }],
+        })
+        expect(emit).toHaveBeenCalledExactlyOnceWith('subscriptionsChange', {
+          ids: ['a'],
+          startSelection: 'stamp',
+          deferApply: true,
+        })
+        await expect(update(['a'])).rejects.toThrow('workflowConflict')
+        expect(rpc).toHaveBeenCalledTimes(1)
+      },
+    )
+
     it('does no work for empty, removed, disabled, busy and manual selections', async () => {
       const store = useSubscribesStore()
       store.subscribes = [

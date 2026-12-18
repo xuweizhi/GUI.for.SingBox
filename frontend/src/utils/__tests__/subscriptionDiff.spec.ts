@@ -1,6 +1,6 @@
 import { it, expect } from 'vitest'
 
-import { diffSubscription, changedSubscriptionIds } from '../subscriptionDiff'
+import { diffSubscription, changedSubscriptionIds, isPendingVersion } from '../subscriptionDiff'
 const nodes = (...ids: string[]) => ids.map((id) => ({ id, tag: id, type: 'ss' }))
 it('compares stable ids and nested parameters without exposing credentials', () => {
   const diff = diffSubscription(
@@ -60,4 +60,32 @@ it('keeps the revision and suppresses events for identical refreshes', () => {
   expect(lastDiff.version).toEqual('old')
   expect(changedSubscriptionIds([item], [{ ...item, updateTime: 300, upload: 200 }])).toEqual([])
   expect(changedSubscriptionIds([item], [])).toEqual(['sub'])
+})
+
+it('keeps the initial pending change through repeated no-op refreshes without double-counting it', () => {
+  const proxies = nodes('a')
+  const cache = [{ server: 'new.example' }]
+  let last = diffSubscription(
+    proxies,
+    [{ server: 'old.example' }],
+    proxies,
+    cache,
+    null,
+    null,
+    undefined,
+    'v1',
+  )
+  for (let i = 0; i < 2; i++) {
+    const repeat = diffSubscription(proxies, cache, proxies, cache, null, null, last, 'v2')
+    expect(repeat.changed).toEqual([])
+    expect(isPendingVersion(repeat)).toBe(true)
+    expect(isPendingVersion(repeat, 'v1')).toBe(false)
+    expect(
+      changedSubscriptionIds(
+        [{ id: 's', proxies, lastDiff: last } as App.Subscription],
+        [{ id: 's', proxies, lastDiff: repeat } as App.Subscription],
+      ),
+    ).toEqual([])
+    last = repeat
+  }
 })

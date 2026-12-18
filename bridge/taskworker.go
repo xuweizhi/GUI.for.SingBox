@@ -202,12 +202,18 @@ type backendNetworkSettings struct {
 }
 
 type scheduledTaskWorkerResultItem struct {
-	Changes *subscriptionCounts `json:"changes,omitempty"`
-	OK      bool                `json:"ok"`
-	Result  string              `json:"result"`
+	ID          string              `json:"id,omitempty"`
+	Action      string              `json:"action,omitempty"`
+	Uncommitted bool                `json:"uncommitted,omitempty"`
+	Skipped     bool                `json:"skipped,omitempty"`
+	Changes     *subscriptionCounts `json:"changes,omitempty"`
+	OK          bool                `json:"ok"`
+	Result      string              `json:"result"`
 }
 
 type scheduledTaskWorkerLogRecord struct {
+	OperationID string                          `json:"operationId,omitempty"`
+	Summary     *subscriptionOutcome            `json:"summary,omitempty"`
 	Application *subscriptionApplication        `json:"application,omitempty"`
 	Source      string                          `json:"source,omitempty"`
 	Type        string                          `json:"type,omitempty"`
@@ -341,6 +347,7 @@ func (a *App) RecordScheduledTaskLog(payload string) FlagResult {
 		}
 	}
 	record.Source = "frontend"
+	record.OperationID, record.Summary = "", nil
 	if record.Type == "" {
 		if tasks, err := loadScheduledTasks(); err == nil {
 			for _, task := range tasks {
@@ -349,6 +356,25 @@ func (a *App) RecordScheduledTaskLog(payload string) FlagResult {
 					break
 				}
 			}
+		}
+	}
+	if subscriptionTaskType(record.Type) {
+		// Browser fallback results can include provider bodies and URLs.
+		// Rebuild the rows from booleans, even for older WebUI clients.
+		record.Application = nil
+		for i, row := range record.Result {
+			message := "Subscription update failed."
+			if row.OK {
+				message = "Subscription updated."
+			}
+			if record.Type == "update::all::subscription::sync-outbound-refs" && i == len(record.Result)-1 {
+				if row.OK {
+					message = "Outbound references synchronized."
+				} else {
+					message = "Outbound synchronization failed."
+				}
+			}
+			record.Result[i] = scheduledTaskWorkerResultItem{OK: row.OK, Result: message}
 		}
 	}
 	a.taskWorker().recordLog(record)
@@ -395,7 +421,15 @@ func (a *App) RunScheduledTaskWorker(id string) FlagResult {
 		return FlagResult{false, err.Error()}
 	}
 
-	if _, err := worker.executeTask(*task); err != nil {
+	record, err := worker.executeTaskLog(*task)
+	if record != nil && record.Summary != nil {
+		// Return the very same sanitized run, including partial failures. Reading
+		// the latest log by task ID can race the next scheduled occurrence.
+		if raw, marshalErr := json.Marshal(record); marshalErr == nil {
+			return FlagResult{err == nil, string(raw)}
+		}
+	}
+	if err != nil {
 		return FlagResult{false, err.Error()}
 	}
 
@@ -782,7 +816,19 @@ func (w *scheduledTaskWorkerSupervisor) stopScheduler() {
 	w.managedTaskIDs = nil
 }
 
+func subscriptionTaskType(kind string) bool {
+	return kind == "update::subscription" || kind == "update::all::subscription" || kind == "update::all::subscription::sync-outbound-refs"
+}
+
 func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([]scheduledTaskWorkerResultItem, error) {
+	record, err := w.executeTaskLog(task)
+	if record == nil {
+		return nil, err
+	}
+	return record.Result, err
+}
+
+func (w *scheduledTaskWorkerSupervisor) executeTaskLog(task scheduledTaskConfig) (*scheduledTaskWorkerLogRecord, error) {
 	if _, err := os.Stat(resolvePath(upgradeJournal)); !os.IsNotExist(err) {
 		return nil, errors.New("pending upgrade")
 	}
@@ -811,13 +857,13 @@ func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([
 	}
 	startTime := time.Now().UnixMilli()
 	var op *operationEntry
-	subscription := task.Type == "update::subscription" || task.Type == "update::all::subscription" || task.Type == "update::all::subscription::sync-outbound-refs"
+	subscription := subscriptionTaskType(task.Type)
 	if w.app != nil && subscription {
 		ops := w.app.operations()
 		op, _, _ = ops.begin(nil, "scheduledSubscription", "", nil, false)
 		ops.progress(op, "updating", nil, 0, 0)
 	}
-	var batch *subscriptionBatch
+	var outcome *subscriptionOutcome
 	result := func() []scheduledTaskWorkerResultItem {
 		dataMutationMu.Lock()
 		if err := updateScheduledTaskLastTime(task.ID, startTime); err != nil {
@@ -831,53 +877,11 @@ func (w *scheduledTaskWorkerSupervisor) executeTask(task scheduledTaskConfig) ([
 		if !subscription {
 			return w.mutateTask(task)
 		}
-		var err error
-		var items []scheduledTaskWorkerResultItem
-		items, batch, err = w.refreshSubscriptions(task, nil)
-		if err != nil {
-			return []scheduledTaskWorkerResultItem{{OK: false, Result: err.Error()}}
-		}
+		items, batch, err := w.refreshSubscriptions(task, nil)
+		items, outcome = w.subscriptionResult(batch, items, err, op)
 		return items
 	}()
-	// Network and conversion errors can include a provider URL or raw payload.
-	// Keep the existing status format without persisting that text in task logs.
-	if batch != nil {
-		for i := range result {
-			if !result[i].OK {
-				result[i].Result = fmt.Sprintf("Subscription update failed (item %d). Check source and conversion settings.", i+1)
-			}
-		}
-	}
-	if op != nil {
-		w.app.operations().progress(op, "applying", nil, len(result), len(result))
-	}
-	application := w.finishSubscriptionBatch(batch, result, op)
-	items, err := w.finishTaskLog(task, startTime, result, application)
-	if op != nil {
-		failed := 0
-		for _, item := range result {
-			if !item.OK {
-				failed++
-			}
-		}
-		state := "succeeded"
-		if err != nil || failed > 0 && failed == len(result) {
-			state = "failed"
-		} else if failed > 0 {
-			state = "partial"
-		} else if application != nil {
-			switch application.State {
-			case "restored", "failed", "recoveryFailed":
-				state = application.State
-			default:
-				if application.Reason == "applyFailed" {
-					state = "partial"
-				}
-			}
-		}
-		w.app.operations().finish(op, state, "", failed)
-	}
-	return items, err
+	return w.finishTaskLog(task, startTime, result, outcome, op)
 }
 func (w *scheduledTaskWorkerSupervisor) mutateTask(task scheduledTaskConfig) []scheduledTaskWorkerResultItem {
 	var result []scheduledTaskWorkerResultItem
@@ -915,30 +919,45 @@ func (w *scheduledTaskWorkerSupervisor) mutateTask(task scheduledTaskConfig) []s
 
 	return result
 }
-func (w *scheduledTaskWorkerSupervisor) finishTaskLog(task scheduledTaskConfig, startTime int64, result []scheduledTaskWorkerResultItem, application *subscriptionApplication) ([]scheduledTaskWorkerResultItem, error) {
+func (w *scheduledTaskWorkerSupervisor) finishTaskLog(task scheduledTaskConfig, startTime int64, result []scheduledTaskWorkerResultItem, summary *subscriptionOutcome, op *operationEntry) (*scheduledTaskWorkerLogRecord, error) {
 	record := scheduledTaskWorkerLogRecord{
-		Application: application,
-		Source:      "backend",
-		Type:        task.Type,
-		ID:          task.ID,
-		Name:        task.Name,
-		StartTime:   startTime,
-		EndTime:     time.Now().UnixMilli(),
-		Result:      result,
+		Summary:   summary,
+		Source:    "backend",
+		Type:      task.Type,
+		ID:        task.ID,
+		Name:      task.Name,
+		StartTime: startTime,
+		EndTime:   time.Now().UnixMilli(),
+		Result:    result,
 	}
 
+	if summary != nil {
+		record.Result = slices.Clone(result)
+		for i := range record.Result {
+			record.Result[i].ID = ""
+		}
+		record.Application = summary.Application
+	}
+	if op != nil {
+		record.OperationID = op.ID
+	}
 	w.recordLog(record)
-
+	if op != nil {
+		w.app.operations().finishSubscription(op, summary)
+	}
 	failures := make([]string, 0)
 	for _, item := range result {
-		if !item.OK {
+		if !item.OK && !item.Skipped {
 			failures = append(failures, item.Result)
 		}
 	}
 	if len(failures) > 0 {
-		return result, fmt.Errorf("scheduled task failed: %s", strings.Join(failures, "; "))
+		return &record, fmt.Errorf("scheduled task failed: %s", strings.Join(failures, "; "))
 	}
-	return result, nil
+	if summary != nil && (summary.State != "succeeded") {
+		return &record, fmt.Errorf("scheduled task failed: %s", summary.Code)
+	}
+	return &record, nil
 }
 
 func (w *scheduledTaskWorkerSupervisor) appendLog(record scheduledTaskWorkerLogRecord) {
@@ -955,10 +974,13 @@ func (w *scheduledTaskWorkerSupervisor) recordLog(record scheduledTaskWorkerLogR
 	if record.Result == nil {
 		record.Result = []scheduledTaskWorkerResultItem{}
 	}
-	w.appendLog(record)
 	if err := appendScheduledTaskWorkerLog(record); err != nil {
+		if record.Summary != nil {
+			record.Summary.HistoryUnavailable = true
+		}
 		log.Printf("Scheduled task log persist failed: %v", err)
 	}
+	w.appendLog(record)
 	if w.app == nil {
 		return
 	}
@@ -2010,8 +2032,10 @@ func (w *scheduledTaskWorkerSupervisor) loadSubscriptionBody(
 	subscribe *subscriptionConfig,
 	settings backendNetworkSettings,
 ) (string, map[string]int64, error) {
+	return w.loadSubscriptionBodyWith(context.Background(), subscribe, settings, "")
+}
+func (w *scheduledTaskWorkerSupervisor) loadSubscriptionBodyWith(ctx context.Context, subscribe *subscriptionConfig, settings backendNetworkSettings, mode string) (string, map[string]int64, error) {
 	userInfo := map[string]int64{}
-
 	switch subscribe.Type {
 	case "Manual":
 		content, err := os.ReadFile(resolvePath(subscribe.Path))
@@ -2020,7 +2044,8 @@ func (w *scheduledTaskWorkerSupervisor) loadSubscriptionBody(
 		content, err := os.ReadFile(resolvePath(subscribe.URL))
 		return string(content), userInfo, err
 	case "Http":
-		proxy, err := w.resolveSubscriptionProxy(subscribe, settings)
+		request := workflowRequest(*subscribe, mode)
+		proxy, err := w.resolveSubscriptionProxy(&request, settings)
 		if err != nil {
 			return "", userInfo, err
 		}
@@ -2028,7 +2053,7 @@ func (w *scheduledTaskWorkerSupervisor) loadSubscriptionBody(
 		for key, value := range subscribe.Header.Request {
 			headers[key] = value
 		}
-		result := w.app.Requests(
+		result := w.app.requestsWithContext(ctx,
 			subscribe.RequestMethod,
 			subscribe.URL,
 			headers,
@@ -2078,13 +2103,14 @@ func (w *scheduledTaskWorkerSupervisor) resolveSubscriptionProxy(
 	case "", "none":
 		return "direct", nil
 	case "custom":
-		return normalizeRequestProxyGo(firstNonEmpty(subscribe.CustomProxy, settings.CustomProxy)), nil
+		proxy, _, err := subscriptionCustomProxy(*subscribe, settings)
+		return proxy, err
 	case "system":
 		return "", nil
 	case "kernel":
 		return "", errors.New("kernel proxy mode is not supported by the backend executor")
 	default:
-		return "", nil
+		return "", errors.New("proxyUnavailable")
 	}
 }
 
@@ -2464,6 +2490,7 @@ func (w *scheduledTaskWorkerSupervisor) doUpdateRuleset(plan *taskResource, rule
 	stage := dest + ".update-" + rand.Text()
 	defer os.Remove(stage)
 	write := false
+	var candidate *srsCandidate
 	switch ruleset.Format {
 	case "source":
 		body, changed, err := w.loadSourceRulesetBody(ruleset, options)
@@ -2499,19 +2526,35 @@ func (w *scheduledTaskWorkerSupervisor) doUpdateRuleset(plan *taskResource, rule
 		default:
 			return errors.New("unsupported binary rule-set source")
 		}
-		path := dest
-		if write {
-			path = stage
+		if err := plan.commit(true, func() error {
+			var err error
+			tmp := ""
+			if write {
+				tmp = stage
+			}
+			candidate, err = prepareSRS(plan.entries[plan.index], dest, tmp, "")
+			return err
+		}); err != nil {
+			return err
 		}
-		if result := w.app.ReadFile(path, IOOptions{Mode: Binary, Range: "0-0"}); !result.Flag {
-			return errors.New(result.Data)
+		defer candidate.close()
+		if err := candidate.validate(w.app.Ctx); err != nil {
+			return err
 		}
 	default:
 		return errors.New("unsupported rule-set format")
 	}
 
-	ruleset.UpdateTime = time.Now().UnixMilli()
-	return plan.commit(write, func() error {
+	return plan.commit(write || candidate != nil, func() error {
+		if candidate != nil {
+			if err := candidate.recheck(); err != nil {
+				return err
+			}
+			if w.app.Ctx != nil && w.app.Ctx.Err() != nil {
+				return w.app.Ctx.Err()
+			}
+		}
+		ruleset.UpdateTime = time.Now().UnixMilli()
 		if !write {
 			return saveRulesets(rulesets)
 		}
@@ -2520,7 +2563,11 @@ func (w *scheduledTaskWorkerSupervisor) doUpdateRuleset(plan *taskResource, rule
 			return err
 		}
 		// Keep the old binary intact until the final same-directory rename.
-		return commitFileUpdates([]fileUpdate{{resolvePath(rulesetsFilePath), data}}, func() error {
+		metadata := fileUpdate{resolvePath(rulesetsFilePath), data}
+		if candidate != nil {
+			return commitRuleSetFile(metadata, candidate.publish)
+		}
+		return commitFileUpdates([]fileUpdate{metadata}, func() error {
 			return os.Rename(stage, dest)
 		})
 	})

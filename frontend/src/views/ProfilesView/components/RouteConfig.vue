@@ -12,6 +12,7 @@ import {
   type NodeGroupOutletBehavior,
   type NodeGroupOutletPreProxyOption,
 } from '@/utils'
+import { inspectRulesets, type RulesetReference } from '@/utils/rulesetReferences'
 
 import RoutePolicyOverview from './RoutePolicyOverview.vue'
 import RouteRulesConfig from './RouteRulesConfig.vue'
@@ -60,7 +61,7 @@ const currentOutlet = computed(() =>
   outbounds.value.find((outbound) => outbound.id === model.value.final),
 )
 const targetType = ref(currentOutlet.value?.source_node_group ? 'group' : 'outbound')
-const emit = defineEmits<{ editOutbound: [id: string] }>()
+const emit = defineEmits<{ editOutbound: [id: string]; locate: [ref: RulesetReference] }>()
 const editRule = async (id: string) => {
   activeKey.value = 'rules'
   await nextTick()
@@ -163,9 +164,17 @@ const handleAdd = () => {
   handlerMap[activeKey.value]?.()
 }
 
-defineExpose({ handleAdd })
+defineExpose({
+  handleAdd,
+  editRule,
+  showRulesets: () => {
+    activeKey.value = 'rule_set'
+  },
+})
 const handleCleanupUnused = () => {
-  const removedRulesets = pruneUnusedProfileRulesets({ route: model.value, dns: props.dns })
+  const profile = { route: model.value, dns: props.dns, inbounds: props.inbounds }
+  if (inspectRulesets(profile).uncertain) return message.warn('profileSimple.rulesetBlocked')
+  const removedRulesets = pruneUnusedProfileRulesets(profile)
   const removedOutlets = pruneUnusedNodeGroupOutlets({
     outbounds: outbounds.value,
     route: model.value,
@@ -247,7 +256,10 @@ const handleCleanupUnused = () => {
               ]"
               @change="applyFinalNodeGroup"
             />
-            <div v-if="finalNodeGroup && finalPreProxyOptions.length > 1" class="flex flex-wrap items-center gap-8">
+            <div
+              v-if="finalNodeGroup && finalPreProxyOptions.length > 1"
+              class="flex flex-wrap items-center gap-8"
+            >
               <Select
                 v-model="finalPreProxyGroup"
                 :options="finalPreProxyOptions"
@@ -273,7 +285,11 @@ const handleCleanupUnused = () => {
       <RouteRulesetConfig
         ref="rulesetConfigRef"
         v-model="model.rule_set"
+        :route="model"
+        :dns="props.dns"
+        :inbounds="props.inbounds"
         :outbound-options="outboundOptions"
+        @locate="emit('locate', $event)"
       />
     </template>
     <template #rules>

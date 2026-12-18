@@ -10,15 +10,7 @@ import {
   SystemDnsResolverTag,
 } from '@/constant/kernel'
 import { Branch } from '@/enums/app'
-import {
-  DnsServer,
-  Outbound,
-  RuleAction,
-  RuleActionReject,
-  RulesetType,
-  RuleType,
-  Strategy,
-} from '@/enums/kernel'
+import { DnsServer, Outbound, RuleAction, RulesetType, RuleType, Strategy } from '@/enums/kernel'
 import {
   useAppSettingsStore,
   useNodeGroupsStore,
@@ -35,11 +27,14 @@ import {
   isValidIPv6,
   resolveNodeGroup,
 } from '@/utils'
+import { indexSelectors } from '@/utils/selectorCatalog'
 import { stateDirectory } from '@/utils/tailscale'
 
 import { generateInbounds } from './inbounds'
 import {
   makeNodeCatalog,
+  selectorIdentities,
+  outboundGraph,
   profileFingerprint,
   profileNodeKey,
   subscriptionNodeKey,
@@ -47,6 +42,8 @@ import {
 import { findOutboundGraphIssues, getOutboundRole, getPrimaryProxyOutbound } from './outboundPolicy'
 import { dnsIndex, outboundIndex, profileIssues } from './profileReferences'
 import { compileQuickDnsRules, compileQuickRouteRules } from './quickRules'
+import { applyRouteAction, applyDnsAction, inlineRuleMatch } from './ruleActions'
+import { validateFinalRulesets } from './rulesetReferences'
 import { compileServiceDns } from './serviceDns'
 import {
   extractSubscriptionConfig,
@@ -62,11 +59,10 @@ const ruleIndex = (rulesets: App.ProfileRuleSet[], inbounds: App.Inbound[]) => (
 })
 
 const generateRule = (rule: App.Rule | App.DnsRule, index: ReturnType<typeof ruleIndex>) => {
+  if (rule.type === RuleType.Inline) return inlineRuleMatch(rule.payload, rule)
   const extra: Recordable = { action: rule.action, invert: rule.invert ? true : undefined }
-  if (rule.type === RuleType.Inline) {
-    deepAssign(extra, JSON.parse(rule.payload))
-  } else if (rule.type === RuleType.RuleSet) {
-    extra[rule.type] = rule.payload.split(',').map((id) => index.rulesets.get(id))
+  if (rule.type === RuleType.RuleSet) {
+    extra[rule.type] = rule.payload.split(',').map((id) => index.rulesets.get(id.trim()))
   } else if (rule.type === RuleType.Inbound) {
     extra[rule.type] = index.inbounds.get(rule.payload)
   } else if ([RuleType.IpIsPrivate, RuleType.IpAcceptAny].includes(rule.type as any)) {
@@ -108,7 +104,11 @@ const generateOutbounds = async (
   dns: Recordable,
   native: App.Profile['native'] = {},
   nativeRouteRoots: string[] = [],
-  nodeIdentities?: { profileId: string; keys: Map<string, string> },
+  nodeIdentities?: {
+    profileId: string
+    keys: Map<string, string>
+    upstreams?: Map<string, string>
+  },
   resources?: GenerationResources,
 ) => {
   const result: Recordable[] = []
@@ -161,7 +161,8 @@ const generateOutbounds = async (
     profileTags.add(outbound.tag)
     usedRuntimeTags.add(outbound.tag)
     nodeIdentities?.keys.set(
-      outbound.tag, profileNodeKey(nodeIdentities.profileId, 'outbound', outbound.id),
+      outbound.tag,
+      profileNodeKey(nodeIdentities.profileId, 'outbound', outbound.id),
     )
   })
   for (const entry of [...(native.outbounds || []), ...(native.endpoints || [])]) {
@@ -424,9 +425,7 @@ const generateOutbounds = async (
         }
       }
       if (!members.length) {
-        throw new Error(
-          `Pre-proxy node group "${group.name}" has no valid runtime members.`,
-        )
+        throw new Error(`Pre-proxy node group "${group.name}" has no valid runtime members.`)
       }
 
       const suffix = behavior === 'auto' ? 'Auto Pre-proxy' : 'Pre-proxy'
@@ -443,6 +442,10 @@ const generateOutbounds = async (
         runtime.tolerance = 150
       }
 
+      nodeIdentities?.keys.set(
+        tag,
+        JSON.stringify(['preproxy', nodeIdentities.profileId, groupId, behavior]),
+      )
       synthesizedPreProxyStrategies.set(cacheKey, tag)
       synthesizedEntries.push(runtime)
 
@@ -546,9 +549,7 @@ const generateOutbounds = async (
 
   // A URL-test has no detour field. Each tested leaf gets its own upstream-specific
   // instance, and nested groups receive equivalent instances with rewritten members.
-  const strategies = new Map(
-    [...result, ...synthesizedEntries].map((entry) => [entry.tag, entry]),
-  )
+  const strategies = new Map([...result, ...synthesizedEntries].map((entry) => [entry.tag, entry]))
   const preProxyByTag = new Map([
     ...synthesizedPreProxyParents,
     ...outbounds
@@ -587,6 +588,7 @@ const generateOutbounds = async (
       proxiesByTag.set(runtimeTag, runtime)
     }
     if (Array.isArray(runtime.outbounds)) {
+      if (upstream) nodeIdentities?.upstreams?.set(runtimeTag, upstream)
       const memberUpstreams = memberPreProxies.get(tag)
       runtime.outbounds = runtime.outbounds.map((member: string, index: number) => {
         const memberUpstream = memberUpstreams?.[index] || ''
@@ -746,25 +748,7 @@ const generateRoute = (
     }
     const extra: Recordable = generateRule(rule, index)
 
-    if (rule.action === RuleAction.Route) {
-      extra.outbound = getOutbound(rule.outbound)
-    } else if (rule.action === RuleAction.RouteOptions) {
-      deepAssign(extra, JSON.parse(rule.outbound))
-    } else if (rule.action === RuleAction.Reject) {
-      extra.method = rule.outbound || RuleActionReject.Default
-    } else if (rule.action === RuleAction.Sniff) {
-      if (rule.sniffer.length) {
-        extra.sniffer = rule.sniffer
-      }
-    } else if (rule.action === RuleAction.Resolve) {
-      if (rule.strategy !== Strategy.Default) {
-        extra.strategy = rule.strategy
-      }
-      extra.server = getDnsServer(rule.server)
-    }
-    if (rule.invert) {
-      extra.invert = true
-    }
+    applyRouteAction(extra, rule, getOutbound, getDnsServer)
     return extra
   })
   if (!quickInserted && quickRouteRules.length) {
@@ -996,22 +980,7 @@ const generateDns = (
       }
       delete extra.__is_fake_ip
     }
-    if ([RuleAction.Route, RuleAction.RouteOptions].includes(rule.action as any)) {
-      rule.disable_cache && (extra.disable_cache = rule.disable_cache)
-      rule.client_subnet && (extra.client_subnet = rule.client_subnet)
-      if (rule.action === RuleAction.Route) {
-        extra.server = getDnsServer(rule.server)
-        if (rule.strategy !== Strategy.Default) {
-          extra.strategy = rule.strategy
-        }
-      }
-    }
-    if ([RuleAction.RouteOptions, RuleAction.Predefined].includes(rule.action as any)) {
-      deepAssign(extra, JSON.parse(rule.server))
-    }
-    if (rule.action === RuleAction.Reject) {
-      extra.method = rule.server || RuleActionReject.Default
-    }
+    applyDnsAction(extra, rule, getDnsServer)
     return extra
   })
   if (!quickDnsInserted && quickDnsRules.length) {
@@ -1074,6 +1043,7 @@ export interface GenerationResources {
 type GenerateConfigOptions = {
   resources?: GenerationResources
   nodeKeys?: Map<string, string>
+  selection?: { graph: string; upstreams: Map<string, string> }
   enableStableConfigCompat?: boolean
   enablePluginProcessing?: boolean
   enableMixinProcessing?: boolean
@@ -1098,7 +1068,7 @@ export const generateConfig = async (
   } = options
 
   const profile = deepClone(originalProfile)
-  const issue = profileIssues(profile)[0]
+  const issue = profileIssues(profile, true)[0]
   if (issue) throw new Error(`${issue.path}: ${issue.reason} ${issue.value}`)
   const dns = generateDns(
     profile.dns,
@@ -1138,7 +1108,9 @@ export const generateConfig = async (
     dns,
     native,
     nativeRouteRoots,
-    options.nodeKeys ? { profileId: profile.id, keys: options.nodeKeys } : undefined,
+    options.nodeKeys
+      ? { profileId: profile.id, keys: options.nodeKeys, upstreams: options.selection?.upstreams }
+      : undefined,
     options.resources,
   )
   // step 1
@@ -1165,6 +1137,7 @@ export const generateConfig = async (
     _adaptToStableBranch(config)
   }
 
+  if (options.selection) options.selection.graph = outboundGraph(config)
   // step 2
   if (enablePluginProcessing && !options.resources) {
     const pluginsStore = usePluginsStore()
@@ -1199,6 +1172,7 @@ export const generateConfig = async (
   }
 
   if (config.experimental?.cache_file) config.experimental.cache_file.path = CoreCacheFileName
+  if (!options.selection) validateFinalRulesets(config)
   return config
 }
 
@@ -1211,8 +1185,10 @@ export const generateConfigDocument = async (
 
   const keys = new Map<string, string>()
   const profileDigest = profileFingerprint(profile)
-  const _config = await generateConfig(profile, { nodeKeys: keys, resources })
+  const selection = { graph: '', upstreams: new Map<string, string>() }
+  const _config = await generateConfig(profile, { nodeKeys: keys, resources, selection })
   const config = await beforeWrite(_config)
+  validateFinalRulesets(config)
 
   if (config.experimental?.cache_file) config.experimental.cache_file.path = CoreCacheFileName
 
@@ -1225,7 +1201,17 @@ export const generateConfigDocument = async (
       if (key) activeKeys.set(node.tag, key)
     }
   }
-  return { text, catalog: { ...makeNodeCatalog(text, profile.id, activeKeys), profileDigest } }
+  const graphVerified = selection.graph === outboundGraph(config)
+  return {
+    text,
+    catalog: {
+      ...makeNodeCatalog(text, profile.id, activeKeys),
+      profileDigest,
+      ...(graphVerified
+        ? indexSelectors(selectorIdentities(config, activeKeys, selection.upstreams))
+        : { selectionVersion: 0 as const }),
+    },
+  }
 }
 
 export const generateConfigFile = async (

@@ -897,23 +897,29 @@ func TestDoUpdatePluginHTTPWritesPluginFile(t *testing.T) {
 func TestRulesetTasksFollowRedirects(t *testing.T) {
 	backendFixtureBase(t)
 	const content = `{"version":3,"rules":[]}`
+	binary := fixtureSRS(t)
+	seedSRSReader(t, "exit 0")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/binary" {
+			_, _ = w.Write([]byte(binary))
+			return
+		}
 		if r.URL.Path == "/latest" {
-			http.Redirect(w, r, "/file", http.StatusFound)
+			http.Redirect(w, r, "/"+r.URL.RawQuery, http.StatusFound)
 			return
 		}
 		_, _ = w.Write([]byte(content))
 	}))
 	defer server.Close()
 	for _, format := range []string{"binary", "source"} {
-		rule := rulesetConfig{ID: "demo", Type: "Http", Format: format, URL: server.URL + "/latest", Path: "data/" + format}
+		rule := rulesetConfig{ID: "demo", Type: "Http", Format: format, URL: server.URL + "/latest?" + format, Path: "data/" + format}
 		if err := saveRulesets([]rulesetConfig{rule}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := NewApp().taskWorker().updateRulesetByID(rule.ID); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(backendFixtureRead(t, rule.Path), "rules") {
+		if body := backendFixtureRead(t, rule.Path); (format == "binary" && body != binary) || (format == "source" && !strings.Contains(body, "rules")) {
 			t.Fatal("did not install redirected response")
 		}
 	}

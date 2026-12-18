@@ -15,13 +15,14 @@ import (
 )
 
 type subscriptionApplication struct {
-	Errors  map[string]int `json:"errors,omitempty"`
-	Batch   string         `json:"batch"`
-	State   string         `json:"state"`
-	Reason  string         `json:"reason,omitempty"`
-	Tested  int            `json:"tested,omitempty"`
-	Failed  int            `json:"failed,omitempty"`
-	Skipped int            `json:"skipped,omitempty"`
+	Selection string         `json:"selection,omitempty"`
+	Errors    map[string]int `json:"errors,omitempty"`
+	Batch     string         `json:"batch"`
+	State     string         `json:"state"`
+	Reason    string         `json:"reason,omitempty"`
+	Tested    int            `json:"tested,omitempty"`
+	Failed    int            `json:"failed,omitempty"`
+	Skipped   int            `json:"skipped,omitempty"`
 }
 type generationSnapshot struct {
 	Profile       map[string]any       `json:"profile"`
@@ -38,9 +39,10 @@ type generatedDocument struct {
 	Dependencies []string        `json:"dependencies"`
 }
 type subscriptionBatch struct {
-	application   subscriptionApplication
-	policies      map[string]string
-	before, after *generationSnapshot
+	startSelection *string
+	application    subscriptionApplication
+	policies       map[string]string
+	before, after  *generationSnapshot
 }
 
 // Collect immutable inputs while the metadata lock is held. The worker never receives
@@ -122,6 +124,9 @@ func (w *scheduledTaskWorkerSupervisor) generationSnapshot() *generationSnapshot
 }
 
 func (w *scheduledTaskWorkerSupervisor) beginSubscriptionBatch(task scheduledTaskConfig) *subscriptionBatch {
+	return w.beginSubscriptionBatchWithPolicy(task, "")
+}
+func (w *scheduledTaskWorkerSupervisor) beginSubscriptionBatchWithPolicy(task scheduledTaskConfig, requested string) *subscriptionBatch {
 	if task.Type != "update::subscription" && task.Type != "update::all::subscription" && task.Type != "update::all::subscription::sync-outbound-refs" {
 		return nil
 	}
@@ -136,8 +141,9 @@ func (w *scheduledTaskWorkerSupervisor) beginSubscriptionBatch(task scheduledTas
 		if sub.Disabled {
 			continue
 		}
-		batch.policies[sub.ID] = sub.UpdatePolicy
-		switch sub.UpdatePolicy {
+		policy := workflowPolicy(requested, sub.UpdatePolicy)
+		batch.policies[sub.ID] = policy
+		switch policy {
 		case "apply", "apply-test":
 			managed = true
 			apply = true
@@ -169,8 +175,9 @@ func (w *scheduledTaskWorkerSupervisor) generateSnapshot(input *generationSnapsh
 	return doc, nil
 }
 func equivalentConfig(a, b []byte) bool {
-	var first, second map[string]any
-	return json.Unmarshal(a, &first) == nil && json.Unmarshal(b, &second) == nil && reflect.DeepEqual(first, second)
+	first, e1 := parseDocument(a)
+	second, e2 := parseDocument(b)
+	return e1 == nil && e2 == nil && reflect.DeepEqual(first, second)
 }
 
 func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscriptionBatch, result []scheduledTaskWorkerResultItem, op *operationEntry) *subscriptionApplication {
@@ -180,6 +187,9 @@ func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscript
 	status := &batch.application
 	changed := false
 	for _, item := range result {
+		if item.Skipped {
+			continue
+		}
 		if !item.OK {
 			status.Reason = "partial"
 			return status
@@ -212,7 +222,8 @@ func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscript
 		return status
 	}
 	active, err := os.ReadFile(resolvePath(headlessCoreConfigFilePath))
-	if err != nil || !equivalentConfig(active, []byte(original.Text)) {
+	installedCatalog, _ := os.ReadFile(resolvePath(nodeIdentityPath))
+	if err != nil || !equivalentGenerated(active, []byte(original.Text), installedCatalog) {
 		status.Reason = "pendingEdits"
 		return status
 	}
@@ -221,10 +232,8 @@ func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscript
 		status.Reason = "manual"
 		return status
 	}
-	if equivalentConfig(active, []byte(updated.Text)) {
-		status.State = "unchanged"
-		return status
-	}
+	// A byte-identical config can map a recycled tag to a different
+	// identity. The core transaction verifies selection before its fast path.
 	oldVersions := map[string]string{}
 	for _, sub := range before.Subscriptions {
 		if sub.LastDiff != nil {
@@ -254,7 +263,7 @@ func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscript
 		}
 	}
 	if !relevant {
-		status.Reason = "manual"
+		status.State, status.Reason = "unchanged", ""
 		return status
 	}
 	application, err := func() (coreApplyResult, error) {
@@ -268,17 +277,20 @@ func (w *scheduledTaskWorkerSupervisor) finishSubscriptionBatch(batch *subscript
 		if currentConfig().Kernel.Profile != after.Profile["id"] {
 			return coreApplyResult{}, errors.New("profile changed")
 		}
-		req := coreApplyRequest{Expected: next, Operation: status.Batch, Profile: currentConfig().Kernel.Profile, Catalog: updated.Catalog}
+		req := coreApplyRequest{Expected: next, Operation: status.Batch, Profile: currentConfig().Kernel.Profile, Catalog: updated.Catalog, original: &original, Subscription: true, Automatic: true, StartSelection: batch.startSelection}
 		return a.applyLocked(req, []byte(updated.Text))
 	}()
 	if err != nil {
 		if application.State == "recoveryFailed" {
-			status.State = application.State
+			status.State, status.Reason, status.Selection = application.State, application.Reason, application.Selection
+			if status.Reason != "" {
+				return status
+			}
 		}
 		status.Reason = "applyFailed"
 		return status
 	}
-	status.State = application.State
+	status.State, status.Reason, status.Selection = application.State, application.Reason, application.Selection
 	if status.State == "applied" && len(tests) > 0 {
 		if op != nil {
 			w.app.operations().progress(op, "checking", nil, len(result), len(result))

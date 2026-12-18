@@ -20,6 +20,7 @@ import {
 import { reportUpdates } from '@/utils/batchFeedback'
 import { removeUnusedResourceCache } from '@/utils/configPersistence'
 import { addRulesetToProfile } from '@/utils/profileRuleset'
+import { rulesetDeletionImpact } from '@/utils/rulesetReferences'
 
 import ResourceActions from '@/components/_common/ResourceActions.vue'
 import ResourcePageShell from '@/components/_common/ResourcePageShell.vue'
@@ -45,7 +46,7 @@ const appSettingsStore = useAppSettingsStore()
 const profilesStore = useProfilesStore()
 const usedBy = (id: string) =>
   profilesStore.profiles.filter((p) =>
-    p.route.rule_set.some((r) => r.type === RulesetType.Local && r.path === id),
+    p.route.rule_set.some((r) => r.type === RulesetType.Local && !r.native_path && r.path === id),
   )
 const keywords = ref('')
 
@@ -125,13 +126,26 @@ const handleUpdateRuleset = async (r: App.RuleSet) => {
 }
 
 const handleDeleteRuleset = async (r: App.RuleSet) => {
+  const version = rulesetsStore.deletionVersion()
+  const impacts = usedBy(r.id).map((profile) => ({
+    profile,
+    ...rulesetDeletionImpact(profile, r.id),
+  }))
+  const details = impacts.flatMap(({ profile, refs, affected, disabled }) => [
+    t('profileSimple.rulesetImpact', [profile.name, affected, disabled]),
+    ...refs.map((ref) => '  ' + ref.path),
+  ])
+  if (impacts.some((i) => i.blocked)) {
+    await confirm(t('common.delete'), [t('profileSimple.rulesetBlocked'), ...details].join('\n'), {
+      type: 'text',
+      okText: 'common.confirm',
+    }).catch(() => undefined)
+    return
+  }
   try {
     await confirm(
       t('common.delete'),
-      [
-        t('common.confirmDelete', [r.name]),
-        ...usedBy(r.id).map((p) => t('workspace.usedBy', [p.name])),
-      ].join('\n'),
+      [t('common.confirmDelete', [r.name]), ...details].join('\n'),
       {
         type: 'text',
         okText: 'common.delete',
@@ -143,7 +157,7 @@ const handleDeleteRuleset = async (r: App.RuleSet) => {
   }
 
   try {
-    await rulesetsStore.deleteRuleset(r.id)
+    await rulesetsStore.deleteRuleset(r.id, version)
     await ignoredError(removeUnusedResourceCache, r, rulesetsStore.rulesets)
     message.success('common.success')
   } catch (error: any) {

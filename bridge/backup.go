@@ -22,7 +22,7 @@ import (
 
 // Only portable GUI data is replaced. The destination keeps its token, core,
 // running configuration, logs, cache, and snapshot history.
-var backupFiles = []string{"user.yaml", "profiles.yaml", "subscribes.yaml", "node-groups.yaml", "rulesets.yaml", "scheduledtasks.yaml", "plugins.yaml"}
+var backupFiles = []string{workflowFileName, "user.yaml", "profiles.yaml", "subscribes.yaml", "node-groups.yaml", "rulesets.yaml", "scheduledtasks.yaml", "plugins.yaml"}
 var backupDirs = []string{"subscribes", "rulesets", "plugins", "local", "locales"}
 var backupRPCMu sync.RWMutex
 
@@ -47,11 +47,12 @@ type backupManifest struct {
 }
 
 type backupPreview struct {
-	Created  time.Time      `json:"created"`
-	Files    int            `json:"files"`
-	Bytes    int64          `json:"bytes"`
-	Counts   map[string]int `json:"counts"`
-	External []string       `json:"external"`
+	WorkflowsAbsent bool           `json:"workflowsAbsent,omitempty"`
+	Created         time.Time      `json:"created"`
+	Files           int            `json:"files"`
+	Bytes           int64          `json:"bytes"`
+	Counts          map[string]int `json:"counts"`
+	External        []string       `json:"external"`
 }
 
 func managedBackupPath(name string) bool {
@@ -95,7 +96,7 @@ func writeBackup(root string, out io.Writer) error {
 			if d.IsDir() {
 				return nil
 			}
-			if isTransientBackupTempFile(d.Name()) {
+			if isTransientBackupTempFile(d.Name()) || name == "rulesets" && isResourceStage(d.Name()) {
 				return nil
 			}
 			name, err := filepath.Rel(root, file)
@@ -254,6 +255,15 @@ func inspectBackup(stage string, p *backupPreview) error {
 		}
 	}
 	for _, name := range backupFiles {
+		if name == workflowFileName {
+			list, err := readWorkflows(filepath.Join(stage, name))
+			if err != nil {
+				return err
+			}
+			p.WorkflowsAbsent = list.Revision == "missing"
+			p.Counts["subscription-workflows"] = len(list.Items)
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(stage, name))
 		if errors.Is(err, os.ErrNotExist) {
 			continue

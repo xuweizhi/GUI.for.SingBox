@@ -41,6 +41,16 @@ mkdir -p build/bin
 go build -trimpath -ldflags="-s -w" -o build/bin/GUI.for.SingBox .
 ```
 
+## 双核心回归
+
+在安装好开发依赖的 Linux 工作副本里指定两个不同版本的本机核心。命令会重建 WebUI 和任务进程，在临时目录中验证手选出口、SRS、路由、DNS、规则集引用和 TUN 配置。仅启用回环测试端口，不启用系统 TUN。
+
+```bash
+SING_BOX_TEST_BINARIES="/absolute/path/to/sing-box:/absolute/path/to/sing-box-latest" make test-cores
+```
+
+普通 `make test` 在未配置核心时会跳过部分集成用例。已验证的核心版本、订阅更新方案和升级前备份要求见[功能与验收记录](docs/superpowers/plans/2026-12-19-v2rayn-8.0.6-verification.md)。本轮修复的 9 项问题、大配置实测和候选文件清理说明见[修复记录](docs/superpowers/plans/2026-12-19-v2rayn-8.0.6-fixes.md)。
+
 ## 运行
 
 ```bash

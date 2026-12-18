@@ -4,7 +4,7 @@ PNPM ?= pnpm
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 GO_LDFLAGS ?= -s -w -X guiforcores/bridge.AppVersion=$(VERSION)
 
-.PHONY: install frontend build test clean
+.PHONY: install frontend build test test-cores clean
 
 install:
 	cd frontend && $(PNPM) install --frozen-lockfile
@@ -22,6 +22,9 @@ test: frontend
 	node scripts/test-taskworker-paths.mjs
 	./scripts/test-headless-systemd-service.sh
 	./scripts/test-rebuild-restart-headless.sh
+
+test-cores: frontend
+	./scripts/test-sing-box-cores.sh
 
 clean:
 	$(GO) clean

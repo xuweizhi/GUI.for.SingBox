@@ -1,0 +1,45 @@
+{
+  "profileId": "work",
+  "config": {
+    "outbounds": [
+      {"tag":"父/组","type":"selector","outbounds":["子/组","auto"]},
+      {"tag":"子/组","type":"selector","outbounds":["A","B"]},
+      {"tag":"auto","type":"urltest","outbounds":["A","B"]},
+      {"tag":"A","type":"direct"},
+      {"tag":"B","type":"socks","server":"127.0.0.1","server_port":1090,"detour":"via"},
+      {"tag":"via","type":"socks","server":"127.0.0.1","server_port":1091}
+    ],
+    "experimental":{"cache_file":{"enabled":true,"cache_id":"work","path":"cache.db"}}
+  },
+  "nodes": [
+    ["父/组","[\"outbound\",\"work\",\"root\"]"],
+    ["子/组","[\"outbound\",\"work\",\"exit\"]"],
+    ["auto","[\"outbound\",\"work\",\"dynamic\"]"],
+    ["A","[\"outbound\",\"work\",\"local\"]"],
+    ["B","[\"subscription\",\"s\",\"b\"]"],
+    ["via","[\"subscription\",\"s\",\"gateway\"]"]
+  ],
+  "selectors": [
+    {"tag":"父/组","kind":"selector","key":"[\"outbound\",\"work\",\"root\"]","chain":[],"members":[
+      {"tag":"子/组","kind":"selector","key":"[\"outbound\",\"work\",\"exit\"]","chain":[]},
+      {"tag":"auto","kind":"urltest","key":"[\"outbound\",\"work\",\"dynamic\"]","chain":[]}
+    ]},
+    {"tag":"子/组","kind":"selector","key":"[\"outbound\",\"work\",\"exit\"]","chain":[],"members":[
+      {"tag":"A","kind":"direct","key":"[\"outbound\",\"work\",\"local\"]","chain":[]},
+      {"tag":"B","kind":"socks","key":"[\"subscription\",\"s\",\"b\"]","chain":["[\"subscription\",\"s\",\"gateway\"]"]}
+    ]}
+  ],
+  "indexed": {
+    "selectionVersion": 2,
+    "selectorMembers": [
+      {"tag":"子/组","kind":"selector","key":"[\"outbound\",\"work\",\"exit\"]","chain":[]},
+      {"tag":"auto","kind":"urltest","key":"[\"outbound\",\"work\",\"dynamic\"]","chain":[]},
+      {"tag":"A","kind":"direct","key":"[\"outbound\",\"work\",\"local\"]","chain":[]},
+      {"tag":"B","kind":"socks","key":"[\"subscription\",\"s\",\"b\"]","chain":["[\"subscription\",\"s\",\"gateway\"]"]}
+    ],
+    "selectors": [
+      {"tag":"父/组","kind":"selector","key":"[\"outbound\",\"work\",\"root\"]","chain":[],"memberIds":[1,2]},
+      {"tag":"子/组","kind":"selector","key":"[\"outbound\",\"work\",\"exit\"]","chain":[],"memberIds":[3,4]}
+    ]
+  }
+}

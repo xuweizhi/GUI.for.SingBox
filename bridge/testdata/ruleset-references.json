@@ -1,0 +1,27 @@
+[
+  {
+    "name": "nested-and-or",
+    "config": {
+      "route": {
+        "rule_set":[{"tag":"office"}],
+        "rules":[{"type":"logical","mode":"and","rules":[{"inbound":"office"},{"type":"logical","mode":"or","rules":[{"rule_set":["office","office"],"invert":true},{"domain_suffix":"office"}]}]}]
+      },
+      "dns":{"rules":[{"rule_set":"office","invert":true}]}
+    }
+  },
+  {"name":"tun-route_address_set-scalar","error":"inbounds[0].route_address_set","config":{"inbounds":[{"type":"tun","route_address_set":"unresolved"}]}},
+  {"name":"tun-route_address_set-list","error":"inbounds[0].route_address_set[0]","config":{"inbounds":[{"type":"tun","route_address_set":["unresolved"]}]}},
+  {"name":"tun-route_exclude_address_set-scalar","error":"inbounds[0].route_exclude_address_set","config":{"inbounds":[{"type":"tun","route_exclude_address_set":"unresolved"}]}},
+  {"name":"tun-route_exclude_address_set-list","error":"inbounds[0].route_exclude_address_set[0]","config":{"inbounds":[{"type":"tun","route_exclude_address_set":["unresolved"]}]}},
+  {"name":"tun-address-and-exclusions","config":{"inbounds":[{"type":"tun","route_address_set":["local","office"],"route_exclude_address_set":"local"},{"type":"tun","route_address_set":[]}],"route":{"rule_set":[{"tag":"local"},{"tag":"office"}]}}},
+  {"name":"ignore-non-tun-address-sets","config":{"inbounds":[{"type":"mixed","route_address_set":"ignore"}]}},
+  {"name":"tun-bad-value","error":"inbounds[0].route_address_set","config":{"inbounds":[{"type":"tun","route_address_set":[12]}]}},
+  {"name":"ignore-extension","config":{"route":{"rules":[{"custom":{"rule_set":"other"},"outbound":"anything"}]}}},
+  {"name":"missing-dns","error":"dns.rules[1].rules[1].rule_set[0]","config":{"dns":{"rules":[{},{"type":"logical","mode":"or","rules":[{"inbound":"office"},{"rule_set":["missing"]}]}]}}},
+  {"name":"missing-route","error":"route.rules[0].rules[0].rule_set","config":{"route":{"rules":[{"type":"logical","mode":"and","rules":[{"rule_set":"missing"}]}]}}},
+  {"name":"duplicate","error":"route.rule_set[1].tag","config":{"route":{"rule_set":[{"tag":"a"},{"tag":"a"}]}}},
+  {"name":"empty","error":"route.rule_set[0].tag","config":{"route":{"rule_set":[{"tag":" "}]}}},
+  {"name":"not-a-string","error":"dns.rules[0]","config":{"dns":{"rules":[{"rule_set":[false]}]}}},
+  {"name":"empty-array","error":"route.rules[0]","config":{"route":{"rules":[{"rule_set":[]}]}}},
+  {"name":"invalid-children","error":"dns.rules[0]","config":{"dns":{"rules":[{"rules":{"rule_set":"other"}}]}}}
+]

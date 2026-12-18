@@ -11,18 +11,19 @@ import (
 )
 
 type operation struct {
-	ID          string `json:"id"`
-	Kind        string `json:"kind"`
-	State       string `json:"state"`
-	Phase       string `json:"phase"`
-	Revision    uint64 `json:"revision"`
-	Started     int64  `json:"startedAt"`
-	Finished    int64  `json:"finishedAt,omitempty"`
-	Cancellable bool   `json:"cancellable"`
-	Completed   int    `json:"completed,omitempty"`
-	Total       int    `json:"total,omitempty"`
-	Failed      int    `json:"failed,omitempty"`
-	Code        string `json:"resultCode,omitempty"`
+	Summary     *subscriptionOutcome `json:"summary,omitempty"`
+	ID          string               `json:"id"`
+	Kind        string               `json:"kind"`
+	State       string               `json:"state"`
+	Phase       string               `json:"phase"`
+	Revision    uint64               `json:"revision"`
+	Started     int64                `json:"startedAt"`
+	Finished    int64                `json:"finishedAt,omitempty"`
+	Cancellable bool                 `json:"cancellable"`
+	Completed   int                  `json:"completed,omitempty"`
+	Total       int                  `json:"total,omitempty"`
+	Failed      int                  `json:"failed,omitempty"`
+	Code        string               `json:"resultCode,omitempty"`
 }
 type operationEntry struct {
 	operation
@@ -154,6 +155,14 @@ func (r *operationRegistry) commit(o *operationEntry) bool {
 	return true
 }
 func (r *operationRegistry) finish(o *operationEntry, state, code string, failed int) {
+	r.complete(o, state, code, failed, nil)
+}
+
+func (r *operationRegistry) finishSubscription(o *operationEntry, summary *subscriptionOutcome) {
+	r.complete(o, summary.State, summary.Code, summary.Counts.Failed, summary)
+}
+
+func (r *operationRegistry) complete(o *operationEntry, state, code string, failed int, summary *subscriptionOutcome) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if o == nil || o.Finished != 0 {
@@ -163,6 +172,7 @@ func (r *operationRegistry) finish(o *operationEntry, state, code string, failed
 		state = "cancelled"
 		code = "cancelled"
 	}
+	o.Summary = summary
 	o.State = state
 	o.Code = code
 	o.Failed = failed
@@ -210,7 +220,12 @@ func (r *operationRegistry) rpc(req rpcRequest) (any, error) {
 				out.Items = append(out.Items, item)
 			}
 		}
-		sort.Slice(out.Items, func(i, j int) bool { return out.Items[i].Started > out.Items[j].Started })
+		sort.Slice(out.Items, func(i, j int) bool {
+			if out.Items[i].Started == out.Items[j].Started {
+				return out.Items[i].Revision > out.Items[j].Revision
+			}
+			return out.Items[i].Started > out.Items[j].Started
+		})
 		return out, nil
 	}
 	var id string
@@ -219,6 +234,9 @@ func (r *operationRegistry) rpc(req rpcRequest) (any, error) {
 	}
 	o := r.entries[id]
 	if o == nil || o.owner != owner && o.owner != "" && o.Kind != "coreUpgrade" {
+		if req.Method == "GetSubscriptionWorkflowResult" {
+			return nil, errors.New("workflowResultExpired")
+		}
 		return nil, errors.New("operation expired")
 	}
 	switch req.Method {
@@ -233,6 +251,14 @@ func (r *operationRegistry) rpc(req rpcRequest) (any, error) {
 		o.cancel()
 		r.publish(o)
 		return "accepted", nil
+	case "GetSubscriptionWorkflowResult":
+		if o.Kind == workflowKind && o.owner == owner && o.detail == nil && o.Finished == 0 {
+			return workflowResult{Items: []workflowItemResult{}}, nil
+		}
+		if o.Kind != workflowKind || o.owner != owner || o.detail == nil {
+			return nil, errors.New("workflowResultExpired")
+		}
+		return o.detail, nil
 	case "GetNodeProbeResult":
 		if o.Kind != "nodeProbe" || o.owner != owner {
 			return nil, errors.New("operation expired")

@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,9 @@ func processedSubscriptionPath(id, source string) string {
 }
 
 func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdate(current subscriptionConfig, settings backendNetworkSettings) (preparedSubscriptionUpdate, error) {
+	return w.prepareSubscriptionUpdateWith(context.Background(), current, settings, "")
+}
+func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdateWith(ctx context.Context, current subscriptionConfig, settings backendNetworkSettings, mode string) (preparedSubscriptionUpdate, error) {
 	var update preparedSubscriptionUpdate
 	// Plugins and scripts may mutate nested fields; never leak a failed update into
 	// the caller's object or a later successful whole-file save.
@@ -39,7 +43,7 @@ func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdate(current subscr
 	subscribe := &update.Subscription
 	previousMetadata := subscribe.Proxies
 	previousNodes := cachedSubscriptionNodes(subscribe.Path)
-	body, userInfo, err := w.loadSubscriptionBody(subscribe, settings)
+	body, userInfo, err := w.loadSubscriptionBodyWith(ctx, subscribe, settings, mode)
 	if err != nil {
 		return update, err
 	}
@@ -61,8 +65,14 @@ func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdate(current subscr
 	if len(extracted.Proxies) > 0 {
 		_, encoded = extracted.Proxies[0]["base64"].(string)
 	}
+	if err := ctx.Err(); err != nil {
+		return update, err
+	}
 	proxies, err := w.applySubscriptionPluginsWithWorker(*subscribe, extracted.Proxies)
 	if err != nil {
+		return update, err
+	}
+	if err := ctx.Err(); err != nil {
 		return update, err
 	}
 	if needsNativeSubscriptionConvert(proxies) {
@@ -89,6 +99,9 @@ func (w *scheduledTaskWorkerSupervisor) prepareSubscriptionUpdate(current subscr
 	subscribe.UpdateTime = time.Now().UnixMilli()
 	subscribe.applyUsage(userInfo, subscribe.UpdateTime)
 	subscribe.Proxies = reconcileSubscriptionIDs(previousMetadata, previousNodes, proxies)
+	if err := ctx.Err(); err != nil {
+		return update, err
+	}
 	if !isDefaultSubscribeScript(subscribe.Script) {
 		// Keep a pre-script identity snapshot: scripts are allowed to rename nodes.
 		before := cachedNodeClone(proxies)

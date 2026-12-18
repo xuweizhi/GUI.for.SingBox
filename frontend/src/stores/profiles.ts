@@ -3,9 +3,10 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
 import { FileExists, ReadFile, WriteFile } from '@/bridge'
-import { ProfilesFilePath } from '@/constant/app'
+import { ProfilesFilePath, RulesetsFilePath } from '@/constant/app'
 import { DefaultOutboundIds } from '@/constant/outbound'
 import * as Defaults from '@/constant/profile'
+import { PluginTrigger } from '@/enums/app'
 import { RuleAction, RuleType } from '@/enums/kernel'
 import {
   applyDnsPreset,
@@ -23,8 +24,10 @@ import { withConfigMutation, parseResourceList } from '@/utils/configPersistence
 import { EditConflict, equal, mergeEdits } from '@/utils/mergeEdits'
 import { profileChange } from '@/utils/nodePreferences'
 import { profileIssues } from '@/utils/profileReferences'
+import { rulesetIssues } from '@/utils/rulesetReferences'
 
 import { useAppSettingsStore } from './appSettings'
+import { usePluginsStore } from './plugins'
 import { useResourceVersions } from './resourceVersions'
 
 export const useProfilesStore = defineStore('profiles', () => {
@@ -44,6 +47,23 @@ export const useProfilesStore = defineStore('profiles', () => {
   }
 
   // The server compares the loaded revision and commits related metadata under the same lock.
+  const mayProvideRulesets = () =>
+    usePluginsStore().plugins?.some(
+      (plugin) =>
+        !plugin.disabled &&
+        plugin.triggers.some(
+          (t) => t === PluginTrigger.OnGenerate || t === PluginTrigger.OnBeforeCoreStart,
+        ),
+    )
+  const guardRulesets = (p: App.Profile, previous?: App.Profile) => {
+    const allow = mayProvideRulesets()
+    const existing = new Set(
+      previous ? rulesetIssues(previous, allow).map((i) => JSON.stringify(i)) : [],
+    )
+    const issue = rulesetIssues(p, allow).find((i) => !existing.has(JSON.stringify(i)))
+    if (issue) throw new Error(issue.path + ' · ' + issue.reason + ' ' + issue.value)
+  }
+
   const writeProfiles = async (
     next: App.Profile[],
     related?: { path: string; content: string }[],
@@ -52,7 +72,10 @@ export const useProfilesStore = defineStore('profiles', () => {
     const content = stringifyNoFolding(next)
     const result = related
       ? await resources.commit({ path: ProfilesFilePath, content }, revision, related, dependencies)
-      : await WriteFile(ProfilesFilePath, content, { ExpectedSHA256: revision })
+      : await WriteFile(ProfilesFilePath, content, {
+          ExpectedSHA256: revision,
+          ...(dependencies ? { ExpectedRevisions: dependencies } : {}),
+        })
     revision = sha256(content).toString()
     return result
   }
@@ -80,8 +103,15 @@ export const useProfilesStore = defineStore('profiles', () => {
 
   const addProfile = (p: App.Profile) =>
     withConfigMutation(async () => {
+      guardRulesets(p)
       const next = [...profiles.value, p]
-      await writeProfiles(next)
+      await writeProfiles(
+        next,
+        undefined,
+        p.route?.rule_set?.length
+          ? { [RulesetsFilePath]: resources.versions[RulesetsFilePath]! }
+          : undefined,
+      )
       profiles.value.push(p)
     })
 
@@ -109,10 +139,17 @@ export const useProfilesStore = defineStore('profiles', () => {
       // Disjoint edits can still conflict semantically, for example when a
       // newly added rule uses the outlet another page has just removed.
       if (opened && !equal(opened, current) && profileIssues(p).length) throw new EditConflict()
+      guardRulesets(p, current)
       const change = profileChange(current, p)
       if (change === 'none') return
       const next = profiles.value.map((profile, index) => (index === idx ? p : profile))
-      await writeProfiles(next)
+      await writeProfiles(
+        next,
+        undefined,
+        !equal(current.route?.rule_set, p.route?.rule_set)
+          ? { [RulesetsFilePath]: resources.versions[RulesetsFilePath]! }
+          : undefined,
+      )
       profiles.value.splice(idx, 1, p)
       eventBus.emit('profileChange', { id, metadataOnly: change === 'metadata', ...options })
     })
@@ -245,6 +282,7 @@ export const useProfilesStore = defineStore('profiles', () => {
     reloadFromDisk,
     saveProfiles,
     writeProfiles,
+    mayProvideRulesets,
     getRevision: () => revision,
     addProfile,
     editProfile,

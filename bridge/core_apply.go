@@ -3,7 +3,6 @@ package bridge
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -31,24 +30,36 @@ type coreApplySnapshot struct {
 	Runtime string `json:"runtime"`
 }
 type coreApplyRequest struct {
-	Revisions map[string]string `json:"revisions,omitempty"`
-	Expected  coreApplySnapshot `json:"expected"`
-	Operation string            `json:"operation"`
-	Catalog   json.RawMessage   `json:"catalog"`
-	Profile   string            `json:"profile"`
-	Automatic bool              `json:"automatic,omitempty"`
+	Subscription   bool               `json:"subscription,omitempty"`
+	StartSelection *string            `json:"startSelection,omitempty"`
+	Approval       *selectionApproval `json:"approval,omitempty"`
+	owner          string
+	session        context.Context
+	original       *generatedDocument // generated in process from the pre-update snapshot
+	Revisions      map[string]string  `json:"revisions,omitempty"`
+	Expected       coreApplySnapshot  `json:"expected"`
+	Operation      string             `json:"operation"`
+	Catalog        json.RawMessage    `json:"catalog"`
+	Profile        string             `json:"profile"`
+	Automatic      bool               `json:"automatic,omitempty"`
 }
 type coreApplyResult struct {
-	State string `json:"state"`
-	PID   int    `json:"pid"`
+	Reason    string           `json:"reason,omitempty"`
+	Selection string           `json:"selection,omitempty"`
+	Review    *selectionReview `json:"review,omitempty"`
+	State     string           `json:"state"`
+	PID       int              `json:"pid"`
 }
 type applyRecord struct {
-	Phase            string
-	Previous         coreApplySnapshot
-	Config           []byte
-	Catalog          []byte
-	Candidate        string
-	CandidateCatalog string
+	BeforePositions   selectorPositions `json:",omitempty"`
+	ExpectedPositions selectorPositions `json:",omitempty"`
+	Manual            selectorPositions `json:",omitempty"`
+	Phase             string
+	Previous          coreApplySnapshot
+	Config            []byte
+	Catalog           []byte
+	Candidate         string
+	CandidateCatalog  string
 }
 type coreLaunch struct {
 	Path string
@@ -225,6 +236,12 @@ func (a *App) launchReady(launch coreLaunch, config []byte) (int, error) {
 }
 
 func validateCandidate(launch coreLaunch, config []byte) error {
+	if !singleManagedConfig(launch.Args) {
+		return errExtraConfig
+	}
+	if err := validateRulesetReferences(config); err != nil {
+		return err
+	}
 	dir := resolvePath("data/.core-apply")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -331,8 +348,15 @@ func (c coreSwitch) restore(r *applyRecord) (coreApplyResult, error) {
 	if err != nil {
 		return failure, errors.New("previous core did not become ready")
 	}
+	if !verifyPositions(pid, r.Config, r.BeforePositions) {
+		return coreApplyResult{State: "recoveryFailed", PID: pid, Selection: "unknown"}, errors.New("restored core selection needs verification")
+	}
 	_ = os.Remove(resolvePath(applyJournal))
-	return coreApplyResult{"restored", pid}, nil
+	result := coreApplyResult{State: "restored", PID: pid}
+	if r.BeforePositions != nil {
+		result.Selection = "preserved"
+	}
+	return result, nil
 }
 
 func (c coreSwitch) run(r *applyRecord, config, catalog []byte) (coreApplyResult, error) {
@@ -349,14 +373,34 @@ func (c coreSwitch) run(r *applyRecord, config, catalog []byte) (coreApplyResult
 	}
 	if r.persist("stopped") == nil && installRuntime(config, catalog) == nil && r.persist("installed") == nil {
 		pid, err := c.start(c.launch, config)
+		if err == nil && r.ExpectedPositions != nil {
+			if runtimeErr := r.verifyRuntime(); runtimeErr != nil {
+				return coreApplyResult{State: "recoveryFailed", PID: pid, Selection: "unknown"}, runtimeErr
+			}
+		}
+		if err == nil && (applySelectedMembers(pid, config, r.Manual) != nil || !verifyPositions(pid, config, r.ExpectedPositions)) {
+			if c.stop(pid, 5) != nil {
+				return coreApplyResult{State: "recoveryFailed", PID: pid, Selection: "unknown"}, errors.New("cannot stop unverified candidate")
+			}
+			result, restoreErr := c.restore(r)
+			result.Reason = "selectionVerifyFailed"
+			return result, restoreErr
+		}
 		if err == nil {
 			if r.persist("ready") == nil {
 				_ = os.Remove(resolvePath(applyJournal))
 			}
-			return coreApplyResult{"applied", pid}, nil
+			result := coreApplyResult{State: "applied", PID: pid}
+			if r.ExpectedPositions != nil {
+				result.Selection = "preserved"
+				if r.Manual != nil {
+					result.Selection = "confirmed"
+				}
+			}
+			return result, nil
 		}
 		if pid > 0 {
-			return coreApplyResult{"recoveryFailed", pid}, errors.New("candidate may still be running; recovery suspended")
+			return coreApplyResult{State: "recoveryFailed", PID: pid}, errors.New("candidate may still be running; recovery suspended")
 		}
 	}
 	return c.restore(r)
@@ -373,24 +417,54 @@ func (a *App) applyCandidate(req coreApplyRequest) (coreApplyResult, error) {
 		return empty, errors.New("core operation in progress")
 	}
 	defer a.lifecycle.Unlock()
-	if req.Operation == a.lastOperation {
+	if req.Operation == a.lastOperation && req.owner == a.lastApplyOwner {
 		return a.lastApply, nil
 	}
 	dataMutationMu.Lock()
 	defer dataMutationMu.Unlock()
-	path := resolvePath(headlessCoreConfigFilePath + ".staged-" + req.Operation)
+	a.sweepSelectionTickets(time.Now())
+	ticket, pending := a.selectionTickets[req.Operation]
+	if pending && ticket.owner != req.owner || !pending && req.Approval != nil {
+		return empty, errors.New("approvalExpired")
+	}
+	path := stagedConfig(req.Operation)
+	info := privatePreviewInfo(path)
+	if info == nil {
+		return empty, errors.New("candidate unavailable")
+	}
 	config, err := os.ReadFile(path)
 	if err != nil {
 		return empty, errors.New("candidate unavailable")
 	}
-	defer os.Remove(path)
+	keepStage := false
+	defer func() {
+		if keepStage {
+			return
+		}
+		delete(a.selectionTickets, req.Operation)
+		if pending {
+			removeSelectionPreview(req.Operation, ticket.seal)
+		} else if current := privatePreviewInfo(path); current != nil && previewFileID(info) == previewFileID(current) {
+			_ = os.Remove(path)
+		}
+	}()
+	if pending && ticket.seal != previewSeal(info, digestBytes(config)) {
+		return empty, errors.New("approvalExpired")
+	}
 	// Runtime-only edits use the installed document and Expected snapshot.
 	if req.Revisions != nil {
 		if err := checkCoreRevisions(req.Revisions); err != nil {
 			return empty, err
 		}
 	}
-	return a.applyLocked(req, config)
+	result, err := a.applyLocked(req, config)
+	if err == nil && !req.Automatic && result.Review != nil {
+		if err := a.retainSelectionPreview(req.Operation, info); err != nil {
+			return empty, err
+		}
+		keepStage = true
+	}
+	return result, err
 }
 
 func checkCoreRecovery() error {
@@ -409,11 +483,8 @@ func (a *App) applyLocked(req coreApplyRequest, config []byte) (coreApplyResult,
 	if err := checkCoreRecovery(); err != nil {
 		return empty, err
 	}
-	var catalog struct {
-		ConfigDigest string
-		ProfileID    string
-	}
-	if json.Unmarshal(req.Catalog, &catalog) != nil || catalog.ConfigDigest != fmt.Sprintf("%x", md5.Sum(config)) || req.Profile == "" || req.Profile != catalog.ProfileID {
+	graph, err := candidateGraph(config, req.Catalog)
+	if err != nil || req.Profile != graph.catalog.ProfileID {
 		return empty, errors.New("configuration catalog mismatch")
 	}
 	launch := launchSettings()
@@ -429,14 +500,57 @@ func (a *App) applyLocked(req coreApplyRequest, config []byte) (coreApplyResult,
 	if err != nil && !os.IsNotExist(err) {
 		return empty, errors.New("cannot preserve active node catalog")
 	}
+	plan, planErr := a.prepareSelection(req, previous, oldCatalog, graph)
+	if planErr != nil {
+		if req.Automatic {
+			reason := "selectionUnknown"
+			if errors.Is(planErr, errSelectionChanged) {
+				reason = "selectionChanged"
+			}
+			return coreApplyResult{State: "pending", PID: snap.PID, Reason: reason}, nil
+		}
+		return empty, planErr
+	}
+	if plan != nil {
+		if !a.approveSelection(plan, req, config, oldCatalog) {
+			if req.Approval != nil || (!req.Automatic && (plan.Review == nil || plan.Review.Token == "")) {
+				return empty, errors.New("approvalExpired")
+			}
+			return coreApplyResult{State: "pending", Reason: "selectionReview", PID: snap.PID, Review: plan.Review}, nil
+		}
+		config, req.Catalog, err = plan.prepareCandidate(graph, config, req.Catalog)
+		if err != nil {
+			return empty, err
+		}
+	}
 	if err := validateCandidate(launch, config); err != nil {
 		return empty, err
 	}
 	if check, err := a.applySnapshot(); err != nil || check != snap {
 		return empty, errors.New("core or sources changed before stop")
 	}
+	if plan != nil {
+		current, readErr := os.ReadFile(resolvePath(nodeIdentityPath))
+		if (readErr != nil && !os.IsNotExist(readErr)) || !bytes.Equal(current, oldCatalog) || !verifyPositions(snap.PID, previous, plan.Before) {
+			if req.Automatic {
+				return coreApplyResult{State: "pending", PID: snap.PID, Reason: "selectionChanged"}, nil
+			}
+			return empty, errSelectionChanged
+		}
+	}
+	// An expired login invalidates its approval up to the commit point.
+	// After the switch begins it must run through verification or recovery.
+	if req.session != nil && req.session.Err() != nil {
+		return empty, errors.New("core operation session expired")
+	}
 	var result coreApplyResult
-	if req.Automatic && bytes.Equal(previous, config) && a.coreInputsUnchanged(snap) {
+	if req.Automatic && equivalentConfig(previous, config) && a.coreInputsUnchanged(snap) {
+		if !bytes.Equal(previous, config) {
+			req.Catalog, err = rebindCatalog(req.Catalog, previous)
+			if err != nil {
+				return empty, err
+			}
+		}
 		// Node identities and subscription versions can change independently
 		// of the bytes consumed by sing-box. Keep the catalog in sync.
 		if !bytes.Equal(oldCatalog, req.Catalog) {
@@ -445,15 +559,21 @@ func (a *App) applyLocked(req coreApplyRequest, config []byte) (coreApplyResult,
 			}
 		}
 		result = coreApplyResult{State: "unchanged", PID: snap.PID}
+		if plan != nil {
+			result.Selection = "preserved"
+		}
 	} else {
 		tx := coreSwitch{a.stopOwnedCore, a.launchReady, launch}
 		r := &applyRecord{Previous: snap, Config: previous, Catalog: oldCatalog}
+		if plan != nil {
+			r.ExpectedPositions, r.BeforePositions, r.Manual = plan.Expected, plan.Before, plan.Manual
+		}
 		result, err = tx.run(r, config, req.Catalog)
 		if err != nil {
 			return result, err
 		}
 	}
-	a.lastOperation = req.Operation
+	a.lastOperation, a.lastApplyOwner = req.Operation, req.owner
 	a.lastApply = result
 	return result, nil
 }
@@ -485,6 +605,13 @@ func (a *App) recoverCoreApply() (bool, error) {
 		}
 		if !controllerReady(pid, active) {
 			return true, errors.New("running core needs manual verification")
+		}
+		expected := r.ExpectedPositions
+		if r.Phase == "prepared" {
+			expected = r.BeforePositions
+		}
+		if !verifyPositions(pid, active, expected) {
+			return true, errors.New("running core selection needs manual verification")
 		}
 		return true, os.Remove(resolvePath(applyJournal))
 	}

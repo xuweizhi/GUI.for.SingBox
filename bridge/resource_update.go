@@ -10,6 +10,7 @@ import (
 )
 
 type resourceOwner struct {
+	Format   string `yaml:"format"`
 	ID       string `yaml:"id"`
 	Disabled bool   `yaml:"disabled"`
 	Type     string `yaml:"type"`
@@ -51,7 +52,7 @@ func checkResourceTargets(metadata string, paths ...string) error {
 		}
 		targets[key] = true
 	}
-	for _, config := range []string{rulesetsFilePath, pluginsFilePath, profilesFilePath, subscribesFilePath, nodeGroupsMetadata, scheduledTasksFilePath, pluginHubFilePath, "data/user.yaml", headlessCoreConfigFilePath, headlessCorePidFilePath, nodeIdentityPath} {
+	for _, config := range []string{workflowFilePath, rulesetsFilePath, pluginsFilePath, profilesFilePath, subscribesFilePath, nodeGroupsMetadata, scheduledTasksFilePath, pluginHubFilePath, "data/user.yaml", headlessCoreConfigFilePath, headlessCorePidFilePath, nodeIdentityPath} {
 		if targets[resourcePathKey(config)] {
 			return errors.New("resource path conflicts with application metadata")
 		}
@@ -81,79 +82,133 @@ func checkResourceTargets(metadata string, paths ...string) error {
 	return nil
 }
 
-// WriteFile already holds dataMutationMu and has checked the source revision.
-// Publish the metadata and source under that lock, including any rollback.
-// Keeping the metadata as the small rollback image also allows large binary
-// sources to be streamed from a verified stage without loading them into RAM.
-func commitResourceSource(path string, data []byte, opts IOOptions) error {
+func checkedResourceOwner(path string, opts IOOptions) (resourceOwner, error) {
 	meta := opts.Related[0]
 	revision := opts.ExpectedRevisions[meta.Path]
 	invalid := errors.New("invalid resource update")
 	if opts.Mode != Text || opts.Range != "" || opts.ExpectedSHA256 == "" ||
 		len(opts.ExpectedRevisions) != 1 || revision == "" || meta.Stage != "" || meta.Digest != "" {
-		return invalid
+		return resourceOwner{}, invalid
 	}
 	if err := checkResourceTargets(meta.Path, path); err != nil {
-		return err
+		return resourceOwner{}, err
 	}
 	metadataPath := resolvePath(meta.Path)
 	if err := checkFileRevision(metadataPath, revision); err != nil {
-		return err
+		return resourceOwner{}, err
 	}
 	var old, next []resourceOwner
 	if revision != "missing" {
 		raw, err := os.ReadFile(metadataPath)
 		if err != nil {
-			return err
+			return resourceOwner{}, err
 		}
 		if err := yaml.Unmarshal(raw, &old); err != nil {
-			return err
+			return resourceOwner{}, err
 		}
 	}
 	content := []byte(meta.Content)
 	if err := yaml.Unmarshal(content, &next); err != nil {
-		return err
+		return resourceOwner{}, err
 	}
 	prevID, err := sourceOwner(old, path)
 	if err != nil {
-		return err
+		return resourceOwner{}, err
 	}
 	nextID, err := sourceOwner(next, path)
 	if err != nil {
-		return err
+		return resourceOwner{}, err
 	}
 	if nextID == "" || (prevID != "" && prevID != nextID) {
-		return invalid
+		return resourceOwner{}, invalid
 	}
 	if prevID == "" && opts.ExpectedSHA256 != "missing" {
 		dir := resolvePath(strings.TrimSuffix(meta.Path, ".yaml"))
 		if filepath.ToSlash(filepath.Dir(path)) != dir {
-			return invalid
+			return resourceOwner{}, invalid
 		}
 	}
 
-	write := func() error { return atomicWriteFile(path, data, 0600) }
-	if opts.SourceStage != "" || opts.SourceDigest != "" {
-		if meta.Path != rulesetsFilePath || !shaPattern.MatchString(opts.SourceStage) ||
-			!shaPattern.MatchString(opts.SourceDigest) || len(data) != 0 {
-			return invalid
+	var owner resourceOwner
+	for _, e := range next {
+		if e.ID == nextID {
+			if owner.ID != "" {
+				return resourceOwner{}, invalid
+			}
+			owner = e
 		}
-		stage := path + ".update-" + opts.SourceStage
-		stat, err := os.Lstat(stage)
-		if err != nil || !stat.Mode().IsRegular() || stat.Size() == 0 {
-			return invalid
-		}
-		if err := checkFileRevision(stage, opts.SourceDigest); err != nil {
-			return err
-		}
-		file, err := os.Open(stage)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		write = func() error { return atomicWriteFrom(path, file, 0600) }
 	}
-	return commitFileUpdates([]fileUpdate{{metadataPath, content}}, write)
+	if meta.Path == rulesetsFilePath {
+		for _, e := range old {
+			if e.ID == prevID && (e.Format == "binary" || owner.Format == "binary") && e != owner {
+				return resourceOwner{}, invalid
+			}
+		}
+		if owner.Format == "binary" && prevID == "" {
+			return resourceOwner{}, invalid
+		}
+	}
+	return owner, nil
+}
+
+func stageSRSRequest(path string, opts IOOptions) (*srsCandidate, error) {
+	dataMutationMu.Lock()
+	defer dataMutationMu.Unlock()
+	if len(opts.Related) != 1 || opts.Related[0].Path != rulesetsFilePath || !shaPattern.MatchString(opts.SourceDigest) {
+		return nil, errSRSInvalid
+	}
+	if err := checkFileRevision(path, opts.ExpectedSHA256); err != nil {
+		return nil, err
+	}
+	entry, err := checkedResourceOwner(path, opts)
+	if err != nil {
+		return nil, err
+	}
+	stage := ""
+	if opts.SourceStage != "" {
+		if !shaPattern.MatchString(opts.SourceStage) {
+			return nil, errSRSInvalid
+		}
+		stage = path + ".update-" + opts.SourceStage
+		// Older clients can send a redundant copy for equivalent paths. A
+		// same-file update may only verify the original, never replace it.
+		if entry.Type == "File" && entry.URL != "" && resourcePathKey(entry.URL) == resourcePathKey(path) {
+			if _, err := regularSRSFile(stage); err != nil || opts.ExpectedSHA256 != opts.SourceDigest || checkFileRevision(stage, opts.SourceDigest) != nil {
+				return nil, errSRSChanged
+			}
+			stage = ""
+		}
+	} else if opts.ExpectedSHA256 != opts.SourceDigest {
+		return nil, errSRSChanged
+	}
+	return prepareSRS(entry, path, stage, opts.SourceDigest)
+}
+
+// WriteFile holds dataMutationMu. Publish the metadata and source under
+// that lock, including any rollback. Keep only the metadata in memory.
+func commitResourceSource(path string, data []byte, opts IOOptions, verified *srsCandidate) error {
+	entry, err := checkedResourceOwner(path, opts)
+	if err != nil {
+		return err
+	}
+	meta := opts.Related[0]
+	write := func() error { return atomicWriteFile(path, data, 0600) }
+	if meta.Path == rulesetsFilePath && entry.Format == "binary" {
+		if verified == nil || verified.dest != path || verified.digest != opts.SourceDigest || len(data) != 0 {
+			return errSRSInvalid
+		}
+		if err := verified.recheck(); err != nil {
+			return err
+		}
+		write = verified.publish
+	} else if verified != nil || opts.SourceStage != "" || opts.SourceDigest != "" {
+		return errSRSInvalid
+	}
+	metadata := fileUpdate{resolvePath(meta.Path), []byte(meta.Content)}
+	if verified != nil {
+		return commitRuleSetFile(metadata, write)
+	}
+	return commitFileUpdates([]fileUpdate{metadata}, write)
 }
 
 // Cache eviction is best effort and follows a successful metadata commit.

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, useTemplateRef } from 'vue'
 import { VueDraggable } from 'vue-draggable-plus'
 import { useI18n, I18nT } from 'vue-i18n'
 
@@ -33,6 +33,7 @@ import { skipReason } from '@/utils/subscriptionBatch'
 
 import ResourceActions from '@/components/_common/ResourceActions.vue'
 import ResourcePageShell from '@/components/_common/ResourcePageShell.vue'
+import ReviewSelectionButton from '@/components/_common/ReviewSelectionButton.vue'
 
 import NodeInspectionPanel from './components/NodeInspectionPanel.vue'
 import ProxiesEditor from './components/ProxiesEditor.vue'
@@ -40,6 +41,7 @@ import ProxiesView from './components/ProxiesView.vue'
 import SubscribeForm from './components/SubscribeForm.vue'
 import SubscribeScript from './components/SubscribeScript.vue'
 import SubscriptionBatchPanel from './components/SubscriptionBatchPanel.vue'
+import SubscriptionWorkflows from './components/SubscriptionWorkflows.vue'
 
 const menuList: App.Menu[] = [
   {
@@ -135,6 +137,7 @@ const appSettingsStore = useAppSettingsStore()
 const pluginsStore = usePluginsStore()
 const usedBy = (id: string) =>
   profilesStore.profiles.filter((p) => profileUsesSubscription(p, id, groupsStore.nodeGroups))
+const workflowPanel = useTemplateRef('workflowPanel')
 const selecting = ref(false)
 const selected = ref<string[]>([])
 function toggleSelect() {
@@ -408,6 +411,9 @@ const onSortUpdate = debounce(
           @click="inspect()"
           >{{ t('inspection.title') }}</Button
         >
+        <Button type="link" data-testid="show-workflows" @click="workflowPanel?.show()">{{
+          t('workflow.title')
+        }}</Button>
         <Button type="link" @click="toggleSelect">{{
           t(selecting ? 'batch.exit' : 'batch.select')
         }}</Button>
@@ -425,11 +431,13 @@ const onSortUpdate = debounce(
       </Button>
     </ResourcePageShell>
   </template>
+  <SubscriptionWorkflows ref="workflowPanel" :selected="selected" />
   <SubscriptionBatchPanel
     v-model="selected"
     :visible="filteredSubscribes"
     :selecting="selecting"
     :application-status="applicationStatus"
+    @save-workflow="workflowPanel?.show(true)"
     @edit="handleShowSubForm"
   />
   <VueDraggable
@@ -608,6 +616,7 @@ const onSortUpdate = debounce(
         <div v-if="s.lastDiff.dns">{{ t('subscribes.diff.dns') }}</div>
         <div v-if="s.lastDiff.reordered">{{ t('subscribes.diff.reordered') }}</div>
         <small>{{ t('subscribes.diff.hint') }}</small>
+        <div v-if="applicationStatus(s) === 'pending'" class="mt-8"><ReviewSelectionButton /></div>
       </details>
       <div v-if="usedBy(s.id).length" class="flex flex-wrap items-center gap-6 mt-8 text-12">
         <span class="text-muted">{{ t('nodeGroups.dependencies') }}</span>

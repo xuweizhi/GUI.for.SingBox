@@ -1,0 +1,181 @@
+[
+  {
+    "items": [
+      {
+        "ok": true
+      },
+      {
+        "ok": false
+      }
+    ],
+    "code": "partial",
+    "state": "partial",
+    "commit": "saved",
+    "counts": [
+      1,
+      1,
+      0,
+      0
+    ]
+  },
+  {
+    "items": [
+      {
+        "ok": false
+      },
+      {
+        "ok": false
+      }
+    ],
+    "code": "allFailed",
+    "state": "failed",
+    "commit": "none",
+    "counts": [
+      0,
+      2,
+      0,
+      0
+    ]
+  },
+  {
+    "items": [
+      {
+        "skipped": true
+      }
+    ],
+    "code": "noTargets",
+    "state": "succeeded",
+    "commit": "none",
+    "counts": [
+      0,
+      0,
+      1,
+      0
+    ]
+  },
+  {
+    "items": [
+      {
+        "ok": true
+      },
+      {
+        "ok": true
+      }
+    ],
+    "commitError": "conflict",
+    "code": "conflict",
+    "state": "failed",
+    "commit": "aborted",
+    "counts": [
+      0,
+      0,
+      0,
+      2
+    ]
+  },
+  {
+    "items": [
+      {
+        "ok": true
+      }
+    ],
+    "commitError": "commitUnknown",
+    "code": "commitUnknown",
+    "state": "failed",
+    "commit": "unknown",
+    "counts": [
+      0,
+      0,
+      0,
+      1
+    ]
+  },
+  {
+    "items": [
+      {
+        "ok": true
+      }
+    ],
+    "application": {
+      "batch": "batch",
+      "state": "pending",
+      "reason": "selectionReview"
+    },
+    "code": "selectionReview",
+    "state": "succeeded",
+    "commit": "saved",
+    "counts": [
+      1,
+      0,
+      0,
+      0
+    ]
+  },
+  {
+    "items": [
+      {
+        "ok": true
+      }
+    ],
+    "application": {
+      "batch": "batch",
+      "state": "restored",
+      "reason": "selectionVerifyFailed",
+      "selection": "preserved"
+    },
+    "code": "restored",
+    "state": "restored",
+    "commit": "saved",
+    "counts": [
+      1,
+      0,
+      0,
+      0
+    ]
+  },
+  {
+    "items": [
+      {
+        "ok": true
+      }
+    ],
+    "application": {
+      "batch": "batch",
+      "state": "recoveryFailed",
+      "selection": "unknown"
+    },
+    "code": "recoveryFailed",
+    "state": "recoveryFailed",
+    "commit": "saved",
+    "counts": [
+      1,
+      0,
+      0,
+      0
+    ]
+  },
+  {
+    "items": [
+      {
+        "ok": true
+      }
+    ],
+    "application": {
+      "batch": "batch",
+      "state": "applied",
+      "selection": "preserved",
+      "tested": 4,
+      "failed": 1,
+      "skipped": 1
+    },
+    "code": "applied",
+    "state": "succeeded",
+    "commit": "saved",
+    "counts": [
+      1,
+      0,
+      0,
+      0
+    ]
+  }
+]

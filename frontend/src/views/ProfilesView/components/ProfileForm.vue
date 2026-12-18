@@ -18,6 +18,7 @@ import {
 } from '@/utils'
 import { EditConflict } from '@/utils/mergeEdits'
 import { nativeOutbounds, profileIssues } from '@/utils/profileReferences'
+import { inspectRulesets, type RulesetReference } from '@/utils/rulesetReferences'
 
 interface Props {
   id?: string
@@ -160,7 +161,27 @@ const nameRequired = ref(false)
 const graphIssues = computed(() =>
   findOutboundGraphIssues(profile.value.outbounds, nodeGroupsStore.nodeGroups),
 )
-const referenceIssues = computed(() => profileIssues(profile.value))
+const referenceIssues = computed(() =>
+  profileIssues(profile.value, profilesStore.mayProvideRulesets?.()),
+)
+const rulesetProblems = computed(
+  () => inspectRulesets(profile.value, profilesStore.mayProvideRulesets?.()).problems,
+)
+const routeEditor = useTemplateRef('routeEditor')
+const dnsEditor = useTemplateRef('dnsEditor')
+const inboundEditor = useTemplateRef('inboundEditor')
+const locateRule = async (item: Pick<RulesetReference, 'section' | 'ruleId'>) => {
+  if (item.section === 'inbounds') {
+    openAdvancedStep(Step.Inbounds)
+    await nextTick()
+    await inboundEditor.value?.showInbound(item.ruleId)
+    return
+  }
+  openAdvancedStep(item.section === 'route' ? Step.Route : Step.Dns)
+  await nextTick()
+  if (!item.ruleId) routeEditor.value?.showRulesets()
+  else await (item.section === 'route' ? routeEditor : dnsEditor).value?.editRule(item.ruleId)
+}
 const issueStep = {
   general: Step.General,
   inbounds: Step.Inbounds,
@@ -182,8 +203,7 @@ const validationReport = computed(() => {
     if (rule.action === RuleAction.Route) lost ||= !rule.outbound
     else if (rule.action === RuleAction.RouteOptions) lost ||= !isValidJson(rule.outbound)
     if (rule.type === RuleType.Inbound) lost ||= !inboundIds.has(rule.payload)
-    else if (rule.type === RuleType.IpIsPrivate)
-      lost ||= !['true', 'false'].includes(rule.payload)
+    else if (rule.type === RuleType.IpIsPrivate) lost ||= !['true', 'false'].includes(rule.payload)
     else if (rule.type === RuleType.RuleSet)
       lost ||= rule.payload.split(',').some((id) => !rulesetIds.has(id))
     return lost
@@ -192,13 +212,9 @@ const validationReport = computed(() => {
     if (rule.type === RuleType.InsertionPoint) return false
     let lost = !rule.payload
     if (rule.action === RuleAction.Route) lost ||= !rule.server
-    else if (
-      rule.action === RuleAction.RouteOptions ||
-      rule.action === RuleAction.Predefined
-    )
+    else if (rule.action === RuleAction.RouteOptions || rule.action === RuleAction.Predefined)
       lost ||= !isValidJson(rule.server)
-    else if (rule.action === RuleAction.Reject)
-      lost ||= !['default', 'drop'].includes(rule.server)
+    else if (rule.action === RuleAction.Reject) lost ||= !['default', 'drop'].includes(rule.server)
     if (rule.type === RuleType.Inbound) lost ||= !inboundIds.has(rule.payload)
     else if (rule.type === RuleType.RuleSet)
       lost ||= rule.payload.split(',').some((id) => !rulesetIds.has(id))
@@ -276,7 +292,9 @@ const handleSave = async () => {
   }
   const issue = referenceIssues.value[0]
   if (issue) {
-    openAdvancedStep(issueStep[issue.section])
+    const location = rulesetProblems.value.find((i) => i.path === issue.path)
+    if (location) await locateRule(location)
+    else openAdvancedStep(issueStep[issue.section])
     message.error(t(`profileSimple.${issue.reason}`, [issue.value, issue.path]))
     return
   }
@@ -385,12 +403,24 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
         <span v-if="counts[index] != null" class="ml-4 text-12 text-secondary">{{
           counts[index]
         }}</span>
-        <span
-          v-if="validationReport.stepIssues[index]"
-          class="step-issue-badge ml-auto text-12"
-          >{{ validationReport.stepIssues[index] }}</span
-        >
+        <span v-if="validationReport.stepIssues[index]" class="step-issue-badge ml-auto text-12">{{
+          validationReport.stepIssues[index]
+        }}</span>
       </Button>
+      <button
+        v-for="issue in rulesetProblems"
+        :key="issue.path"
+        type="button"
+        class="profile-health text-12"
+        @click="locateRule(issue)"
+      >
+        {{
+          issue.deferred
+            ? t('profileSimple.rulesetDeferred', [issue.path])
+            : t('profileSimple.' + issue.reason, [issue.value, issue.path])
+        }}
+        {{ issue.active ? '' : t('common.disabled') }}
+      </button>
       <button
         v-if="validationIssueCount"
         type="button"
@@ -400,9 +430,9 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
       >
         {{ t('workspace.reviewSection', [firstIssueLabel]) }} · {{ validationIssueCount }}
       </button>
-      <span v-else class="profile-health profile-health--ok text-12" role="status"
-        >{{ t('workspace.validationOk') }}</span
-      >
+      <span v-else class="profile-health profile-health--ok text-12" role="status">{{
+        t('workspace.validationOk')
+      }}</span>
     </nav>
     <main class="profile-content">
       <SimpleProfileEditor
@@ -415,13 +445,19 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
           <GeneralConfig v-model="generalConfig" :outbound-options="outboundOptions" />
         </div>
         <div v-show="currentStep === Step.Inbounds">
-          <InboundsConfig v-model="profile.inbounds" />
+          <InboundsConfig
+            ref="inboundEditor"
+            v-model="profile.inbounds"
+            :profile="profile"
+            @locate="(ruleId: string) => locateRule({ section: 'route', ruleId })"
+          />
         </div>
         <div v-show="currentStep === Step.Outbounds">
           <OutboundsConfig ref="outboundEditor" v-model="profile.outbounds" :profile="profile" />
         </div>
         <div v-show="currentStep === Step.Route">
           <RouteConfig
+            ref="routeEditor"
             v-model="profile.route"
             v-model:outbounds="profile.outbounds"
             v-model:primary-proxy-outbound="primaryProxy"
@@ -431,11 +467,13 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
             :dns="profile.dns"
             :inbounds="profile.inbounds"
             :experimental="profile.experimental"
+            @locate="locateRule"
             @edit-outbound="editOutbound"
           />
         </div>
         <div v-show="currentStep === Step.Dns">
           <DnsConfig
+            ref="dnsEditor"
             v-model="profile.dns"
             :profile="profile"
             :inbound-options="inboundOptions"

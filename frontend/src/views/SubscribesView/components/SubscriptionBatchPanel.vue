@@ -29,7 +29,7 @@ const props = defineProps<{
   applicationStatus: (s: App.Subscription) => string
 }>()
 const selected = defineModel<string[]>({ required: true })
-const emit = defineEmits<{ edit: [id: string] }>()
+const emit = defineEmits<{ edit: [id: string]; saveWorkflow: [] }>()
 const { t } = useI18n()
 const store = useSubscribesStore()
 const auth = useWebuiAuthStore()
@@ -232,6 +232,9 @@ async function checkChanges() {
         <span class="text-12">{{
           t('batch.selection', [selected.length, available, hidden])
         }}</span>
+        <Button size="small" :disabled="busy || !selected.length" @click="emit('saveWorkflow')">{{
+          t('workflow.saveAs')
+        }}</Button>
         <span>{{ t('batch.proxy') }}</span>
         <Select v-model="mode" :options="modes" :disabled="busy" size="small" />
         <Button

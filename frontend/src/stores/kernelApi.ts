@@ -18,6 +18,7 @@ import {
 import { setRuntimeController } from '@/api/runtimeController'
 import {
   ApplyCoreCandidate,
+  DiscardSelectionPreview,
   CoreApplySnapshot,
   FindOwnedCore,
   StopOwnedCore,
@@ -42,6 +43,7 @@ import {
 import { DefaultInboundMixed } from '@/constant/profile'
 import { Branch, PluginTrigger } from '@/enums/app'
 import { Inbound, RulesetType, TunStack } from '@/enums/kernel'
+import i18n from '@/lang'
 import {
   useAppSettingsStore,
   useProfilesStore,
@@ -70,11 +72,14 @@ import { profileUsesSubscription, getNodeGroupDependencies } from '@/utils/nodeG
 import {
   legacyNodeKeys,
   makeNodeCatalog,
+  outboundGraph,
   profileFingerprint,
   profileNodeKey,
   readNodeCatalog,
   type NodeCatalog,
 } from '@/utils/nodePreferences'
+import { validateFinalRulesets } from '@/utils/rulesetReferences'
+import { isPendingVersion } from '@/utils/subscriptionDiff'
 
 import type { CoreApiConfig, CoreApiProxy } from '@/types/kernel'
 
@@ -152,8 +157,8 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       tag,
     )
 
-  const readInstalled = async () => {
-    if (runtimeProfile && installedText) return
+  const readInstalled = async (force = false) => {
+    if (!force && runtimeProfile && installedText) return
     const revision = refreshRevision
     const txt = await ReadFile(CoreConfigFilePath)
     const catalogText = await ReadFile(catalogPath).catch(() => '')
@@ -320,6 +325,8 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
   const stopping = ref(false)
   const restarting = ref(false)
   const needRestart = ref(false)
+  const selectionPending = ref(false)
+  let startSelection: string | undefined
   let pendingAtDisconnect = false
   const coreStateLoading = ref(true)
   let processGeneration = 0
@@ -348,6 +355,8 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     pendingAtDisconnect = false
     ++refreshRevision
     needRestart.value = false
+    selectionPending.value = false
+    startSelection = undefined
     destroyWebsocket()
     running.value = false
     corePid.value = -1
@@ -358,6 +367,21 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     proxies.value = {}
     resetConfig()
   }
+  const hasPendingSubscriptions = () => {
+    const catalog = nodeCatalog.value
+    const saved = profilesStore.currentProfile
+    return (
+      !!installedText &&
+      !!saved &&
+      (!catalog || catalog.profileId === saved.id) &&
+      subscribesStore.subscribes.some(
+        (sub) =>
+          isPendingVersion(sub.lastDiff, catalog?.subscriptionVersions?.[sub.id]) &&
+          profileUsesSubscription(saved, sub.id, nodeGroupsStore.nodeGroups),
+      )
+    )
+  }
+
   const attachCore = async (pid: number, preservePending = false): Promise<void> => {
     const generation = processGeneration
     const pending = preservePending && (needRestart.value || pendingAtDisconnect)
@@ -386,12 +410,14 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     running.value = true
     const catalog = nodeCatalog.value
     const saved = profilesStore.currentProfile
+    const subscriptionPending = hasPendingSubscriptions()
+    selectionPending.value = subscriptionPending
     const changed =
       catalog &&
       (catalog.pending ||
         catalog.profileId !== saved?.id ||
         (catalog.profileDigest && saved && catalog.profileDigest !== profileFingerprint(saved)))
-    if (pending || changed) markPending()
+    if (pending || changed || subscriptionPending) markPending()
     else needRestart.value = false
     pendingAtDisconnect = false
   }
@@ -585,6 +611,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       if (previous) {
         const config = patchRuntimeDocument(installedText, previous, profile)
         const processed = await beforeWrite(config)
+        validateFinalRulesets(processed)
         const text = JSON.stringify(processed, null, 2)
         const old = nodeCatalog.value
         const keys = new Map<string, string>()
@@ -592,8 +619,20 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
           const key = nodeKeys.value.get(node.tag)
           if (key) keys.set(node.tag, key)
         }
+        const sameGraph = outboundGraph(JSON.parse(installedText)) === outboundGraph(processed)
         catalog = {
           ...old,
+          ...(!sameGraph
+            ? {
+                selectionVersion: 0,
+                selectors: undefined,
+                selectorMembers: undefined,
+                runtimeDefaults: undefined,
+                runtimeDefaultKeys: undefined,
+                selectionBaseDigest: undefined,
+                retiredTags: undefined,
+              }
+            : {}),
           ...makeNodeCatalog(text, old?.profileId || profile.id, keys),
           pending: old?.pending || needRestart.value,
         }
@@ -628,6 +667,9 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
         catalog && !_profile
           ? {
               ...catalog,
+              subscriptionDependencies: subscribesStore.subscribes
+                .filter((s) => profileUsesSubscription(profile, s.id, nodeGroupsStore.nodeGroups))
+                .map((s) => s.id),
               subscriptionVersions: Object.fromEntries(
                 subscribesStore.subscribes
                   .filter((s) => s.lastDiff?.version)
@@ -742,11 +784,13 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     assertCoreIdle()
     await doStopCore()
   }
-  const restartCore = (
+  const restartCore = async (
     cleanupTask?: () => Promise<any>,
     keepRuntimeProfile = false,
     maintenance = false,
-  ) => applyCore({ cleanupTask, keepRuntimeProfile, maintenance })
+  ) => {
+    await applyCore({ cleanupTask, keepRuntimeProfile, maintenance })
+  }
 
   const applyCore = async ({
     cleanupTask,
@@ -767,6 +811,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     const generation = processGeneration
     const profile = keepRuntimeProfile ? runtimeProfile : undefined
     let candidate: Candidate | undefined
+    let preview: { operation: string; token: string } | undefined
     try {
       // Maintenance actions may replace the executable. They validate after cleanup.
       if (!maintenance && !cleanupTask) {
@@ -804,22 +849,61 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
         applyingCandidate = true
         ++refreshRevision
         const operation = candidate.path.slice(CoreConfigStagedFilePath.length + 1)
-        const result = await ApplyCoreCandidate(
-          snapshot,
-          operation,
-          candidate.catalog.profileId,
-          candidate.catalog,
-          automatic,
-          keepRuntimeProfile ? undefined : candidate.revisions,
-        )
+        const prepared = candidate
+        const catalog = candidate.catalog
+        const protection =
+          !keepRuntimeProfile &&
+          selectionPending.value &&
+          (!nodeCatalog.value || catalog.profileId === nodeCatalog.value.profileId)
+        const apply = (approval?: import('@/bridge/browser/go/bridge/App').SelectionApproval) =>
+          ApplyCoreCandidate(
+            snapshot,
+            operation,
+            catalog.profileId,
+            catalog,
+            automatic,
+            keepRuntimeProfile ? undefined : prepared.revisions,
+            {
+              subscription: protection,
+              startSelection: automatic && protection ? startSelection : undefined,
+              approval,
+            },
+          )
+        const result = await (async () => {
+          const response = await apply()
+          if (response.state !== 'pending' || automatic || !response.review) return response
+          preview = { operation, token: response.review.token }
+          const { reviewSelections } = await import('@/utils/selectionReview')
+          const approval = await reviewSelections(response.review)
+          if (!approval) return response
+          if (
+            session !== sessionRevision ||
+            generation !== processGeneration ||
+            prepared.version !== configurationVersion()
+          )
+            throw new Error('Configuration changed during validation')
+          return apply(approval)
+        })()
           .finally(() => {
             applyingCandidate = false
           })
           .catch(async (error) => {
             if (session === sessionRevision) await reconcileCore()
+            const code = error instanceof Error ? error.message : String(error)
+            if (['selectionUnknown', 'selectionChanged', 'approvalExpired'].includes(code))
+              throw new Error(i18n.global.t('subscribes.apply.' + code))
             throw error
           })
         if (session !== sessionRevision) return
+        if (result.state === 'pending') {
+          selectionPending.value = true
+          markPending()
+          return
+        }
+        if (!keepRuntimeProfile) {
+          selectionPending.value = false
+          startSelection = undefined
+        }
         clearInstalled()
         if (result.state === 'unchanged') {
           await refreshConfig()
@@ -829,7 +913,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
             candidate.version === configurationVersion()
           )
             needRestart.value = false
-          return
+          return result.state
         }
         ++processGeneration
         destroyWebsocket()
@@ -843,6 +927,7 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
           throw new Error('Core startup failed. The previous configuration was restored.')
         }
         if (candidate.version !== configurationVersion()) markPending()
+        if (result.state === 'applied') return result.state
         return
       }
       await doStopCore()
@@ -861,7 +946,9 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
         markPending()
       throw error
     } finally {
-      if (candidate) await RemoveFile(candidate.path).catch(() => undefined)
+      if (preview) {
+        await DiscardSelectionPreview(preview.operation, preview.token).catch(() => undefined)
+      } else if (candidate) await RemoveFile(candidate.path).catch(() => undefined)
       restarting.value = false
     }
   }
@@ -930,14 +1017,17 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       needRestart.value = true
   })
 
-  eventBus.on('subscriptionChange', ({ id }) => {
+  eventBus.on('subscriptionChange', ({ id, startSelection: stamp }) => {
     const profile = profilesStore.currentProfile
     if (
       running.value &&
       profile &&
       profileUsesSubscription(profile, id, nodeGroupsStore.nodeGroups)
-    )
+    ) {
+      startSelection = stamp
+      selectionPending.value = true
       needRestart.value = true
+    }
   })
 
   eventBus.on('subscriptionsChange', (change) => {
@@ -948,6 +1038,8 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
       profile &&
       ids.some((id) => profileUsesSubscription(profile, id, nodeGroupsStore.nodeGroups))
     ) {
+      selectionPending.value = true
+      startSelection = change?.startSelection
       if (change?.deferApply) markPending()
       else needRestart.value = true
     }
@@ -993,7 +1085,13 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     application: import('@/bridge/app').SubscriptionApplication,
     changedIds: string[] = [],
   ) => {
-    if (application.state === 'unchanged') return
+    if (application.state === 'unchanged') {
+      if (running.value && application.selection === 'preserved') {
+        clearInstalled()
+        await refreshConfig()
+      }
+      return
+    }
     if (application.state === 'pending') {
       const profile = profilesStore.currentProfile
       if (
@@ -1004,7 +1102,16 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
           ))
       )
         return
-      if (running.value) markPending()
+      if (running.value) {
+        if (
+          application.reason?.startsWith('selection') ||
+          changedIds.some(
+            (id) => profile && profileUsesSubscription(profile, id, nodeGroupsStore.nodeGroups),
+          )
+        )
+          selectionPending.value = true
+        markPending()
+      }
       return
     }
     if (restarting.value || stopping.value || starting.value) return
@@ -1042,17 +1149,30 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     stopCore,
     restartCore,
     initCoreState,
-    async syncManagedCore() {
+    async syncManagedCore(checkSubscriptions = false) {
       if (starting.value || stopping.value || restarting.value) return
       const revision = sessionRevision
       const generation = processGeneration
       const pid = await findOwnedCore()
-      if (
-        revision !== sessionRevision ||
-        generation !== processGeneration ||
-        (corePid.value === pid && !controllerError.value)
-      )
+      if (revision !== sessionRevision || generation !== processGeneration) return
+      if (corePid.value === pid && !controllerError.value) {
+        if (checkSubscriptions && running.value && pid > 0) {
+          // Saving or rebinding a catalog does not necessarily change the PID.
+          const refresh = refreshRevision
+          await readInstalled(true)
+          if (
+            revision !== sessionRevision ||
+            generation !== processGeneration ||
+            refresh !== refreshRevision
+          )
+            return
+          if (hasPendingSubscriptions()) {
+            selectionPending.value = true
+            markPending()
+          }
+        }
         return
+      }
       if (pid <= 0) {
         if (running.value) await onCoreStopped()
         return
@@ -1065,6 +1185,24 @@ export const useKernelApiStore = defineStore('kernelApi', () => {
     detachCore,
     pid: corePid,
     syncSubscriptionApplication,
+    async applyWorkflowChanges(pid: number, changed: string[]) {
+      if (
+        !running.value ||
+        corePid.value !== pid ||
+        !selectionPending.value ||
+        !startSelection ||
+        hasLifecycleHooks() ||
+        !profilesStore.currentProfile ||
+        !changed.some((id) =>
+          profileUsesSubscription(profilesStore.currentProfile!, id, nodeGroupsStore.nodeGroups),
+        )
+      )
+        return false
+      const applied = await applyCore({ automatic: true })
+      if (!running.value || selectionPending.value || needRestart.value) return false
+      return applied || false
+    },
+    selectionPending,
     subscriptionVersion: (id: string) =>
       running.value && nodeCatalog.value?.profileId === profilesStore.currentProfile?.id
         ? nodeCatalog.value?.subscriptionVersions?.[id]

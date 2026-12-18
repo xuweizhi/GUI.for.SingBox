@@ -5,13 +5,16 @@ import { useI18n } from 'vue-i18n'
 import { useLogsStore, useScheduledTasksStore } from '@/stores'
 import { buildSmartRegExp, confirm, formatDate, message } from '@/utils'
 
+import SubscriptionResult from '@/components/_common/SubscriptionResult.vue'
+
 import type { Column } from '@/components/Table/index.vue'
 
 interface Props {
   id?: string
+  operationId?: string
 }
 
-const props = withDefaults(defineProps<Props>(), { id: '' })
+const props = withDefaults(defineProps<Props>(), { id: '', operationId: '' })
 
 const { t } = useI18n()
 const logsStore = useLogsStore()
@@ -19,6 +22,7 @@ const scheduledTasksStore = useScheduledTasksStore()
 
 const selectedTaskId = ref(props.id || '')
 const keywords = ref('')
+const operation = ref(props.operationId || '')
 
 const columns: Column[] = [
   {
@@ -72,6 +76,7 @@ const filteredLogs = computed(() => {
     : undefined
   return logsStore.scheduledtasksLogs
     .filter((v) => {
+      if (operation.value && v.operationId !== operation.value) return false
       const hitTask = selectedTaskId.value
         ? v.id
           ? v.id === selectedTaskId.value
@@ -86,7 +91,7 @@ const filteredLogs = computed(() => {
     })
     .map((v, idx) => ({
       ...v,
-      _rowKey: `${v.id || v.name}-${v.startTime}-${v.endTime}-${idx}`,
+      _rowKey: v.operationId || `${v.id || v.name}-${v.startTime}-${v.endTime}-${idx}`,
     }))
 })
 
@@ -107,6 +112,9 @@ const clearLogs = async () => {
 <template>
   <div class="h-full flex flex-col">
     <div class="flex flex-wrap items-center gap-8">
+      <Button v-if="operation" size="small" @click="operation = ''"
+        >{{ operation.slice(0, 8) }} ×</Button
+      >
       <span class="text-12 text-muted"> {{ t('scheduledtask.name') }}: </span>
       <Select v-model="selectedTaskId" :options="taskOptions" size="small" />
       <Input
@@ -131,7 +139,8 @@ const clearLogs = async () => {
       v-if="filteredLogs.length === 0"
       class="flex-1 flex flex-col items-center justify-center gap-8"
     >
-      <Empty />
+      <span v-if="operation">{{ t('subscribes.apply.waitHistory') }}</span>
+      <Empty v-else />
       <Button
         v-if="keywords.trim() || selectedTaskId"
         size="small"
@@ -155,7 +164,17 @@ const clearLogs = async () => {
       class="mt-8"
     >
       <template #result="{ record }">
-        <div v-if="record.application" class="text-left text-12 mb-6">
+        <div v-if="record.summary" class="text-left mb-6">
+          <span
+            >{{ t('service.' + record.summary.state) }} ·
+            {{ record.summary.batchId.slice(0, 8) }}</span
+          >
+          <SubscriptionResult :summary="record.summary" />
+          <RouterLink v-if="record.application?.failed" to="/netcheck">{{
+            t('service.details')
+          }}</RouterLink>
+        </div>
+        <div v-else-if="record.application" class="text-left text-12 mb-6">
           {{ t('subscribes.apply.' + record.application.state) }} ·
           {{ record.application.batch.slice(0, 8) }}
           <div v-if="record.application.reason">
@@ -183,10 +202,36 @@ const clearLogs = async () => {
             :key="`${record._rowKey}-${index}`"
             class="break-all"
           >
-            <span :style="{ color: item.ok ? 'var(--success-color)' : 'var(--danger-color)' }"
+            <span
+              v-if="item.skipped || item.uncommitted || item.action === 'batch'"
+              class="text-muted"
               >●</span
             >
-            {{ item.result }}
+            <span
+              v-else
+              :style="{ color: item.ok ? 'var(--success-color)' : 'var(--danger-color)' }"
+              >●</span
+            >
+            <template v-if="!record.summary">{{ item.result }}</template>
+            <template v-else-if="item.action === 'sync'">{{
+              t(item.ok ? 'subscribes.apply.syncComplete' : 'subscribes.apply.syncFailed')
+            }}</template>
+            <template v-else-if="item.action === 'batch'">{{ t('workflow.uncommitted') }}</template>
+            <template v-else>
+              {{ t('subscribes.apply.itemIndex', [Number(index) + 1]) }} ·
+              {{
+                t(
+                  'workflow.' +
+                    (item.skipped
+                      ? 'skipped'
+                      : item.uncommitted
+                        ? 'uncommitted'
+                        : item.ok
+                          ? 'saved'
+                          : 'failed'),
+                )
+              }}
+            </template>
             <span v-if="item.changes">
               ·
               {{

@@ -1,6 +1,8 @@
 import { SystemDnsResolverTag } from '@/constant/kernel'
 import { DnsServer, Outbound, RuleAction, RulesetType, RuleType } from '@/enums/kernel'
 
+import { rulesetIssues } from './rulesetReferences'
+
 type ReferenceProfile = Pick<
   App.Profile,
   'outbounds' | 'route' | 'dns' | 'experimental' | 'primary_proxy_outbound' | 'native'
@@ -9,7 +11,13 @@ type Section = 'general' | 'inbounds' | 'outbounds' | 'route' | 'dns'
 
 export interface ProfileIssue {
   section: Section
-  reason: 'duplicateTag' | 'missingReference' | 'ambiguousReference' | 'emptyTag'
+  reason:
+    | 'duplicateTag'
+    | 'missingReference'
+    | 'ambiguousReference'
+    | 'emptyTag'
+    | 'invalidInline'
+    | 'analysisLimit'
   value: string
   path: string
 }
@@ -173,7 +181,7 @@ export const dnsReferences = (p: ReferenceProfile) => {
   return refs
 }
 
-export const profileIssues = (p: App.Profile): ProfileIssue[] => {
+export const profileIssues = (p: App.Profile, deferExternal = false): ProfileIssue[] => {
   const issues: ProfileIssue[] = []
   const checkTags = (section: Section, rows: { tag: string }[]) => {
     const seen = new Map<string, number>()
@@ -230,7 +238,14 @@ export const profileIssues = (p: App.Profile): ProfileIssue[] => {
   checkIds('inbounds', p.inbounds)
   checkIds('outbounds', p.outbounds)
   checkIds('dns', dns)
-  checkIds('route', p.route.rule_set)
+  issues.push(
+    ...rulesetIssues(p, deferExternal).map(({ section, reason, value, path }) => ({
+      section,
+      reason,
+      value,
+      path,
+    })),
+  )
   const outputs = outboundIndex(p.outbounds, p.native)
   const resolvers = dnsIndex(p.dns, p.native)
   for (const { id, section, path, active } of outboundReferences(p)) {

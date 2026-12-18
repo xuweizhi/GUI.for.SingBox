@@ -122,6 +122,26 @@ describe('scheduledtasks store', () => {
     expect(store.scheduledtasks[0]?.lastTime).toBe(300)
   })
 
+  it('keeps separate runs with the same timestamps while deduplicating their replayed events', async () => {
+    setActivePinia(createPinia())
+    vi.spyOn(usePluginsStore(), 'reloadFromDisk').mockResolvedValue(undefined)
+    const first = { ...createLog(100), operationId: 'operation-one' }
+    const second = { ...createLog(100), operationId: 'operation-two' }
+    bridgeMocks.GetScheduledTaskWorkerLogs.mockResolvedValue([first])
+    const store = useScheduledTasksStore()
+    const logsStore = useLogsStore()
+    store.scheduledtasks.push(createTask(ScheduledTasksType.UpdatePlugin))
+    await store.setupScheduledTasks()
+    const handler = bridgeMocks.EventsOn.mock.calls[0]?.[1]
+    handler(first)
+    handler(second)
+    handler({ ...second })
+    expect(logsStore.scheduledtasksLogs.map((row) => row.operationId)).toEqual([
+      'operation-two',
+      'operation-one',
+    ])
+  })
+
   it('clears frontend logs and the backend worker log store', async () => {
     setActivePinia(createPinia())
     const store = useScheduledTasksStore()
@@ -205,6 +225,25 @@ describe('scheduledtasks store', () => {
     expect(log?.startTime).toEqual(expect.any(Number))
     expect(log?.endTime).toEqual(expect.any(Number))
     expect(bridgeMocks.RecordScheduledTaskLog).toHaveBeenCalledWith(log)
+  })
+
+  it('returns the run reported by the server even when another execution already finished', async () => {
+    setActivePinia(createPinia())
+    const own = { ...createLog(100), operationId: 'one', summary: { state: 'partial' } }
+    bridgeMocks.RunScheduledTaskWorker.mockResolvedValue(own)
+    bridgeMocks.GetScheduledTaskWorkerLogs.mockResolvedValue([
+      { ...createLog(200), operationId: 'two' },
+    ])
+    const store = useScheduledTasksStore()
+    store.workerStatus = {
+      available: true,
+      nodePath: '/usr/bin/node',
+      supportedTypes: [ScheduledTasksType.UpdateAllSubscription],
+      managedTaskIds: ['task-1'],
+    }
+    store.scheduledtasks.push(createTask(ScheduledTasksType.UpdateAllSubscription))
+    await expect(store.runScheduledTask('task-1')).resolves.toEqual(own)
+    expect(bridgeMocks.GetScheduledTaskWorkerLogs).not.toHaveBeenCalled()
   })
 
   it('returns the worker scheduled task log when a task runs in the backend', async () => {

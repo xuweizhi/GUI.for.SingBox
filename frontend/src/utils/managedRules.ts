@@ -20,7 +20,12 @@ import {
 } from '@/enums/kernel'
 
 import { deepClone, sampleID } from './others'
-import { getOutboundRole, getPrimaryProxyOutbound, setInitialOutboundTarget } from './outboundPolicy'
+import {
+  getOutboundRole,
+  getPrimaryProxyOutbound,
+  setInitialOutboundTarget,
+} from './outboundPolicy'
+import { inspectRulesets } from './rulesetReferences'
 
 export type ManagedToggleKey =
   | 'tunSniff'
@@ -48,7 +53,8 @@ const RULESET_URL_BY_TAG: Record<string, string> = {
     'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/private.srs',
   'GeoIP-Private':
     'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/private.srs',
-  'GeoSite-CN': 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs',
+  'GeoSite-CN':
+    'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs',
   'GeoIP-CN': 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs',
   'GeoLocation-!CN':
     'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/geolocation-!cn.srs',
@@ -178,42 +184,19 @@ export const ensureProfileRuleset = (
   return created
 }
 
-const collectInlineRulesetTags = (node: unknown, tags: Set<string>) => {
-  if (!node || typeof node !== 'object') return
-  const record = node as Record<string, unknown>
-  const rs = record.rule_set
-  if (typeof rs === 'string' && rs) tags.add(rs)
-  else if (Array.isArray(rs)) {
-    rs.forEach((item) => {
-      if (typeof item === 'string' && item) tags.add(item)
-    })
-  }
-  if (Array.isArray(record.rules)) {
-    record.rules.forEach((child) => collectInlineRulesetTags(child, tags))
-  }
-}
-
 export const pruneUnusedProfileRulesets = (
-  profile: Pick<App.Profile, 'route' | 'dns'>,
+  profile: Pick<App.Profile, 'route' | 'dns'> & Partial<Pick<App.Profile, 'inbounds'>>,
 ): string[] => {
-  const usedIds = new Set<string>()
-  const usedTags = new Set<string>()
-  const collect = (rules: Array<{ type: string; payload: string }>) => {
-    rules.forEach((rule) => {
-      if (rule.type === RuleType.RuleSet && rule.payload) {
-        rule.payload.split(',').forEach((id) => id && usedIds.add(id))
-      } else if (rule.type === RuleType.Inline && rule.payload) {
-        try {
-          collectInlineRulesetTags(JSON.parse(rule.payload), usedTags)
-        } catch {
-          // Ignore malformed inline JSON during pruning.
-        }
-      }
-    })
-  }
-  collect(profile.route.rules)
-  collect(profile.dns?.rules || [])
-
+  const { references, uncertain, problems } = inspectRulesets(profile)
+  if (
+    uncertain ||
+    problems.some(
+      (issue) => issue.reason === 'ambiguousReference' || issue.reason === 'duplicateTag',
+    )
+  )
+    return []
+  const usedIds = new Set(references.map((r) => r.definitionId))
+  const usedTags = new Set(references.filter((r) => r.kind === 'tag').map((r) => r.value))
   const removed: string[] = []
   for (let i = profile.route.rule_set.length - 1; i >= 0; i--) {
     const rs = profile.route.rule_set[i]!
@@ -284,11 +267,7 @@ const resolveGlobalOutboundRef = (
   getPrimaryProxyOutbound(profile)?.id ||
   profile.outbounds[0]?.id
 
-const insertRuleForManagedKey = (
-  profile: App.Profile,
-  rule: App.Rule,
-  key: App.ManagedRuleKey,
-) => {
+const insertRuleForManagedKey = (profile: App.Profile, rule: App.Rule, key: App.ManagedRuleKey) => {
   const preambleRank = PREAMBLE_ORDER.indexOf(key)
   if (preambleRank !== -1) {
     // Insert before the first existing rule whose preamble rank is strictly greater, or before InsertionPoint.
@@ -310,7 +289,9 @@ const insertRuleForManagedKey = (
     return
   }
 
-  const insertionIdx = profile.route.rules.findIndex((item) => item.type === RuleType.InsertionPoint)
+  const insertionIdx = profile.route.rules.findIndex(
+    (item) => item.type === RuleType.InsertionPoint,
+  )
   if (insertionIdx === -1) {
     profile.route.rules.push(rule)
     return
@@ -591,9 +572,7 @@ export const applyDnsPreset = (profile: App.Profile, preset: App.DnsPreset) => {
   const defaults = DefaultDnsServers()
   const byDefaultId = (id: string) => deepClone(defaults.find((server) => server.id === id)!)
 
-  const localResolver = ensureServer('Local-DNS-Resolver', () =>
-    byDefaultId('Local-DNS-Resolver'),
-  )
+  const localResolver = ensureServer('Local-DNS-Resolver', () => byDefaultId('Local-DNS-Resolver'))
   const localDns = ensureServer('Local-DNS', () => byDefaultId('Local-DNS'))
   localDns.domain_resolver = localResolver.id
   const remoteResolver = ensureServer('Remote-DNS-Resolver', () =>
@@ -700,3 +679,10 @@ export const applyDnsPreset = (profile: App.Profile, preset: App.DnsPreset) => {
     profile.experimental.cache_file.store_fakeip = true
   }
 }
+
+export const activeDnsHijacks = (rules: App.Rule[]) =>
+  rules.flatMap((rule, index) =>
+    rule.enable && rule.type !== RuleType.InsertionPoint && rule.action === RuleAction.HijackDNS
+      ? [{ id: rule.id, index }]
+      : [],
+  )

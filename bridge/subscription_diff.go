@@ -7,14 +7,17 @@ import (
 )
 
 type subscriptionDiff struct {
-	Version     string   `json:"version" yaml:"version"`
-	Added       []string `json:"added" yaml:"added"`
-	Removed     []string `json:"removed" yaml:"removed"`
-	Renamed     []string `json:"renamed" yaml:"renamed"`
-	Changed     []string `json:"changed" yaml:"changed"`
-	AlsoRenamed []string `json:"alsoRenamed" yaml:"alsoRenamed"`
-	DNS         bool     `json:"dns" yaml:"dns"`
-	Reordered   bool     `json:"reordered" yaml:"reordered"`
+	// Repeated no-op refreshes reset the per-run counts, but must not erase
+	// a pending first change on installations with no previous catalog version.
+	VersionChanged bool     `json:"versionChanged,omitempty" yaml:"versionChanged,omitempty"`
+	Version        string   `json:"version" yaml:"version"`
+	Added          []string `json:"added" yaml:"added"`
+	Removed        []string `json:"removed" yaml:"removed"`
+	Renamed        []string `json:"renamed" yaml:"renamed"`
+	Changed        []string `json:"changed" yaml:"changed"`
+	AlsoRenamed    []string `json:"alsoRenamed" yaml:"alsoRenamed"`
+	DNS            bool     `json:"dns" yaml:"dns"`
+	Reordered      bool     `json:"reordered" yaml:"reordered"`
 }
 type subscriptionCounts struct {
 	Added     int  `json:"added"`
@@ -79,6 +82,7 @@ func diffSubscription(before subscriptionConfig, oldCache []map[string]any, afte
 	}
 	if before.LastDiff != nil && before.LastDiff.Version != "" && *d.counts() == (subscriptionCounts{}) {
 		d.Version = before.LastDiff.Version
+		d.VersionChanged = before.LastDiff.VersionChanged || *before.LastDiff.counts() != (subscriptionCounts{})
 	}
 	return d
 }

@@ -16,6 +16,7 @@ import {
   useSubscribesStore,
 } from '@/stores'
 
+import { knownTunDNSMode } from './inbounds'
 import { equal } from './mergeEdits'
 import { resolveNodeGroup } from './nodeGroup'
 import { createTextMatcher, deepAssign, deepClone, sampleID } from './others'
@@ -297,9 +298,9 @@ export const restoreProfile = (
     profile?.route.rules.some((rule) => !!rule.service_dns_server_id) ||
     Boolean(
       profile?.route.quick_rules &&
-        (profile.route.quick_rules.direct.length ||
-          profile.route.quick_rules.proxy.length ||
-          profile.route.quick_rules.block.length),
+      (profile.route.quick_rules.direct.length ||
+        profile.route.quick_rules.proxy.length ||
+        profile.route.quick_rules.block.length),
     )
   // Restore edited route and DNS rules together to avoid duplicating derived rules.
   const preserveQuickRules = hasDerivedRules && rawPreserveRouteRules && rawPreserveDnsRules
@@ -464,6 +465,7 @@ const restoreInbounds = (inbounds: Recordable[], InboundsIds: Recordable): App.I
     if (raw.type === Inbound.Tun) {
       const template = Defaults.DefaultInboundTun()
       inbound.tun = {
+        ...(knownTunDNSMode(raw.dns_mode) ? { dns_mode: raw.dns_mode } : {}),
         interface_name: raw.interface_name ?? template.interface_name,
         address: raw.address == null ? template.address : asList(raw.address),
         mtu: raw.mtu ?? template.mtu,

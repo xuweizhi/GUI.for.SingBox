@@ -5,6 +5,7 @@ import { sampleID } from '@/utils'
 
 export const CoreApplySnapshot = Bridge.CoreApplySnapshot
 export const ApplyCoreCandidate = Bridge.ApplyCoreCandidate
+export const DiscardSelectionPreview = Bridge.DiscardSelectionPreview
 
 interface ExecOptions {
   Candidate?: { operation: string; catalog: unknown; revisions: Record<string, string> }

@@ -17,7 +17,16 @@ func TestSubscriptionDiff(t *testing.T) {
 		t.Fatal(string(data))
 	}
 	after.LastDiff = d
-	if diffSubscription(after, next, after, next).Version != d.Version {
-		t.Fatal("identical update created a new revision")
+	for range 2 {
+		repeated := diffSubscription(after, next, after, next)
+		if repeated.Version != d.Version || !repeated.VersionChanged || *repeated.counts() != (subscriptionCounts{}) {
+			t.Fatal("identical update lost a pending revision or reported another change")
+		}
+		after.LastDiff = repeated
+	}
+	legacy := after
+	legacy.LastDiff = nil
+	if diffSubscription(legacy, next, legacy, next).VersionChanged {
+		t.Fatal("first identical legacy update marked as changed")
 	}
 }

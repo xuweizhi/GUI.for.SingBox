@@ -71,6 +71,28 @@ func TestCommitSubscriptionBatch(t *testing.T) {
 	}
 }
 
+func TestCommitSubscriptionBatchCancelledAtWriteBoundary(t *testing.T) {
+	req := batchFixture(t)
+	calls := 0
+	dataMutationMu.Lock()
+	result := commitSubscriptionBatchLocked(req, func() bool {
+		calls++
+		return false
+	})
+	dataMutationMu.Unlock()
+	if result.OK || result.Code != "conflict" || calls != 1 {
+		t.Fatalf("commit guard was skipped: result=%+v calls=%d", result, calls)
+	}
+	if backendFixtureRead(t, subscribesFilePath) != testBatchMetadata || backendFixtureRead(t, "data/local/b.json") != "[]" {
+		t.Fatal("cancelled batch modified its inputs")
+	}
+	for _, path := range []string{"data/subscribes/a.json", processedSubscriptionPath("b", "data/local/b.json")} {
+		if _, err := os.Stat(resolvePath(path)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected cache after cancellation: %s", path)
+		}
+	}
+}
+
 func TestCommitSubscriptionBatchRejectsStaleOrInvalid(t *testing.T) {
 	for name, mutate := range map[string]func(*testing.T, *subscriptionBatchRequest){
 		"empty patch": func(t *testing.T, r *subscriptionBatchRequest) { r.Items[1].Fields = nil },

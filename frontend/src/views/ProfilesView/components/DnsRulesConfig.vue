@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, ref } from 'vue'
+import { computed, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { DraggableOptions } from '@/constant/app'
@@ -21,6 +21,9 @@ import {
 } from '@/enums/kernel'
 import { useBool } from '@/hooks'
 import { deepClone, isValidJson, message } from '@/utils'
+import { startLogical, logicalSummary, type LogicalContext } from '@/utils/logicalRules'
+
+import LogicalRuleEditor from './LogicalRuleEditor.vue'
 
 interface Props {
   inboundOptions: { label: string; value: string }[]
@@ -43,15 +46,48 @@ const isInsertionPointMissing = computed(
 const { t } = useI18n()
 const [showEditModal] = useBool(false)
 
+const logicalContext = computed<LogicalContext>(() => ({
+  section: 'dns',
+  inbounds: props.inboundOptions,
+  ruleSets: props.ruleSet,
+}))
+const editorKey = ref(0)
+const editor = useTemplateRef('editor')
+const combine = () => {
+  try {
+    const text = startLogical(fields.value, logicalContext.value)
+    fields.value.type = RuleType.Inline
+    fields.value.payload = text
+    editorKey.value++
+  } catch {
+    message.warn('logicalRules.jsonOnly')
+  }
+}
+
 const handleAdd = () => {
+  editorKey.value++
   ruleId = -1
   fields.value = DefaultDnsRule()
   showEditModal.value = true
 }
 
-defineExpose({ handleAdd })
+defineExpose({
+  handleAdd,
+  editById: (id: string) => {
+    const index = model.value.findIndex((row) => row.id === id)
+    if (index >= 0) handleEdit(index)
+  },
+})
 
 const handleAddEnd = () => {
+  if (fields.value.type === RuleType.Inline) {
+    const text = editor.value?.validated()
+    if (editor.value && !text) {
+      message.warn('kernel.route.rules.invalid')
+      return false
+    }
+    if (text) fields.value.payload = text
+  }
   if (fields.value.type !== RuleType.InsertionPoint) {
     if (!fields.value.payload.trim()) {
       message.warn('workspace.required')
@@ -86,6 +122,7 @@ const handleAddEnd = () => {
 }
 
 const handleEdit = (index: number) => {
+  editorKey.value++
   ruleId = index
   fields.value = deepClone(model.value[index]!)
   showEditModal.value = true
@@ -184,7 +221,7 @@ const hasLost = (rule: App.DnsRule) => {
 
 const formatRuleParts = (rule: App.DnsRule) => {
   const { type, payload, server, action, invert } = rule
-  let displayPayload = payload
+  let displayPayload = type === RuleType.Inline ? (logicalSummary(payload, t) ?? payload) : payload
   if (type === RuleType.RuleSet) {
     displayPayload = rule.payload
       .split(',')
@@ -302,11 +339,27 @@ const isRulesetSelected = (id: string) => fields.value.payload.split(',').includ
       {{ t('kernel.dns.rules.type') }}
       <Select v-model="fields.type" :options="DnsRuleTypeOptions" @change="updateRuleType" />
     </div>
+    <Button
+      v-if="fields.type !== RuleType.Inline || fields.payload.trim() === '{}'"
+      data-testid="start-logical"
+      size="small"
+      @click="combine"
+      >{{ t('logicalRules.title') }}</Button
+    >
     <div class="form-item">
       {{ t('kernel.dns.rules.action') }}
       <Radio v-model="fields.action" :options="DnsRuleActionOptions" @change="updateRuleAction" />
     </div>
-    <div v-if="fields.type !== RuleType.RuleSet" class="form-item">
+    <LogicalRuleEditor
+      v-if="fields.type === RuleType.Inline"
+      :key="editorKey"
+      ref="editor"
+      :context="logicalContext"
+      :rule="fields"
+      :outbounds="outboundOptions"
+      :servers="serversOptions"
+    />
+    <div v-else-if="fields.type !== RuleType.RuleSet" class="form-item">
       {{ t('kernel.dns.rules.payload') }}
       <Radio
         v-if="fields.type === RuleType.ClashMode"
@@ -327,13 +380,6 @@ const isRulesetSelected = (id: string) => fields.value.payload.split(',').includ
         v-model="fields.payload"
         :options="inboundOptions"
       />
-      <CodeEditor
-        v-else-if="fields.type === RuleType.Inline"
-        v-model="fields.payload"
-        editable
-        lang="json"
-        class="w-full"
-      />
       <Switch
         v-else-if="[RuleType.IpIsPrivate, RuleType.IpAcceptAny].includes(fields.type as any)"
         :model-value="fields.payload === 'true'"
@@ -342,7 +388,7 @@ const isRulesetSelected = (id: string) => fields.value.payload.split(',').includ
       <Input v-else v-model="fields.payload" autofocus />
     </div>
     <div class="form-item">
-      {{ t('kernel.route.rules.invert') }}
+      {{ t(fields.type === RuleType.Inline ? 'logicalRules.invert' : 'kernel.route.rules.invert') }}
       <Switch v-model="fields.invert" />
     </div>
     <Card class="mt-4 mb-16">

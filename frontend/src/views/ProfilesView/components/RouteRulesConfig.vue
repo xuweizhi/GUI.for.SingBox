@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, ref } from 'vue'
+import { computed, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { DraggableOptions } from '@/constant/app'
@@ -34,6 +34,9 @@ import {
   type NodeGroupOutletBehavior,
   type NodeGroupOutletPreProxyOption,
 } from '@/utils'
+import { startLogical, logicalSummary, type LogicalContext } from '@/utils/logicalRules'
+
+import LogicalRuleEditor from './LogicalRuleEditor.vue'
 
 interface Props {
   inboundOptions: { label: string; value: string }[]
@@ -105,7 +108,27 @@ const resetOutletPreProxy = () => {
   outletCustomPreProxyOutboundId.value = ''
 }
 
+const logicalContext = computed<LogicalContext>(() => ({
+  section: 'route',
+  inbounds: props.inboundOptions,
+  ruleSets: props.ruleSet,
+}))
+const editorKey = ref(0)
+const editor = useTemplateRef('editor')
+const combine = () => {
+  if (fields.value.service_dns_server_id) return message.warn('logicalRules.unlink')
+  try {
+    const text = startLogical(fields.value, logicalContext.value)
+    fields.value.type = RuleType.Inline
+    fields.value.payload = text
+    editorKey.value++
+  } catch {
+    message.warn('logicalRules.jsonOnly')
+  }
+}
+
 const handleAdd = () => {
+  editorKey.value++
   ruleId = -1
   fields.value = DefaultRouteRule()
   targetType.value = 'outbound'
@@ -151,6 +174,18 @@ const commitPendingRulesets = (
 }
 
 const handleAddEnd = () => {
+  if (fields.value.type === RuleType.Inline) {
+    if (fields.value.service_dns_server_id) {
+      message.warn('logicalRules.unlink')
+      return false
+    }
+    const text = editor.value?.validated()
+    if (editor.value && !text) {
+      message.warn('kernel.route.rules.invalid')
+      return false
+    }
+    if (text) fields.value.payload = text
+  }
   if (fields.value.type !== RuleType.InsertionPoint) {
     if (!fields.value.payload.trim()) {
       message.warn('workspace.required')
@@ -165,7 +200,11 @@ const handleAddEnd = () => {
     message.error('kernel.route.rules.invalid')
     return false
   }
-  if (fields.value.action === RuleAction.Route && targetType.value === 'outbound' && !fields.value.outbound) {
+  if (
+    fields.value.action === RuleAction.Route &&
+    targetType.value === 'outbound' &&
+    !fields.value.outbound
+  ) {
     message.warn('workspace.required')
     return false
   }
@@ -190,6 +229,7 @@ const handleAddEnd = () => {
 }
 
 const handleEdit = (index: number) => {
+  editorKey.value++
   ruleId = index
   fields.value = deepClone(model.value[index]!)
   rulesetQuery.value = ''
@@ -349,7 +389,7 @@ const hasLost = (rule: App.Rule) => {
 
 const formatRuleParts = (rule: App.Rule) => {
   const { type, payload, outbound, action, invert } = rule
-  let displayPayload = payload
+  let displayPayload = type === RuleType.Inline ? (logicalSummary(payload, t) ?? payload) : payload
   if (type === RuleType.RuleSet) {
     displayPayload = rule.payload
       .split(',')
@@ -647,11 +687,33 @@ const resetTarget = () => {
       {{ t('kernel.route.rules.type') }}
       <Select v-model="fields.type" :options="RulesTypeOptions" @change="updateRuleType" />
     </div>
+    <div v-if="fields.service_dns_server_id" class="form-item">
+      <span>{{ t('logicalRules.unlink') }}</span>
+      <Button type="link" @click="delete fields.service_dns_server_id">{{
+        t('logicalRules.removeLink')
+      }}</Button>
+    </div>
+    <Button
+      v-if="fields.type !== RuleType.Inline || fields.payload.trim() === '{}'"
+      data-testid="start-logical"
+      size="small"
+      @click="combine"
+      >{{ t('logicalRules.title') }}</Button
+    >
     <div class="form-item">
       {{ t('kernel.route.rules.action.name') }}
       <Radio v-model="fields.action" :options="RuleActionOptions" @change="updateRuleAction" />
     </div>
-    <div v-if="isSupportPayload" class="form-item">
+    <LogicalRuleEditor
+      v-if="fields.type === RuleType.Inline"
+      :key="editorKey"
+      ref="editor"
+      :context="logicalContext"
+      :rule="fields"
+      :outbounds="outboundOptions"
+      :servers="serverOptions"
+    />
+    <div v-else-if="isSupportPayload" class="form-item">
       {{ t('kernel.route.rules.payload') }}
       <Radio
         v-if="fields.type === RuleType.ClashMode"
@@ -672,13 +734,6 @@ const resetTarget = () => {
         v-model="fields.payload"
         :options="inboundOptions"
       />
-      <CodeEditor
-        v-else-if="fields.type === RuleType.Inline"
-        v-model="fields.payload"
-        editable
-        lang="json"
-        class="w-full"
-      />
       <Switch
         v-else-if="fields.type === RuleType.IpIsPrivate"
         :model-value="fields.payload === 'true'"
@@ -687,7 +742,7 @@ const resetTarget = () => {
       <Input v-else v-model="fields.payload" autofocus />
     </div>
     <div class="form-item">
-      {{ t('kernel.route.rules.invert') }}
+      {{ t(fields.type === RuleType.Inline ? 'logicalRules.invert' : 'kernel.route.rules.invert') }}
       <Switch v-model="fields.invert" />
     </div>
     <Card class="mt-4 mb-16">
@@ -897,7 +952,7 @@ const resetTarget = () => {
         </div>
       </template>
       <div
-        v-else-if="!(rulesetsStore.rulesetHub?.list?.length) && hasHubLoader"
+        v-else-if="!rulesetsStore.rulesetHub?.list?.length && hasHubLoader"
         class="flex justify-center my-8"
       >
         <Button size="small" :loading="hubLoading" @click="handleLoadRulesetHub">

@@ -1,6 +1,10 @@
 import { md5 } from 'js-md5'
 import { parse } from 'yaml'
 
+import type { IndexedSelector, SelectorIdentity, SelectorMember } from './selectorCatalog'
+
+export type { SelectorMember, SelectorIdentity } from './selectorCatalog'
+
 export const subscriptionNodeKey = (subscriptionId: string, nodeId: string) =>
   JSON.stringify(['subscription', subscriptionId, nodeId])
 
@@ -16,8 +20,66 @@ export const makeNodeCatalog = (
   profileId,
   nodes: Array.from(keys),
 })
+
+export function outboundGraph(config: Recordable) {
+  return JSON.stringify([config.outbounds, config.endpoints])
+}
+
+// Identity includes the ordered detour path. A node can be reached through
+// multiple pre-proxies, and each generated strategy may itself be a variant.
+export function selectorIdentities(
+  config: Recordable,
+  keys: Map<string, string>,
+  upstreams: Map<string, string>,
+): SelectorIdentity[] {
+  const nodes = new Map<string, Recordable>()
+  for (const node of [...(config.outbounds || []), ...(config.endpoints || [])])
+    nodes.set(node.tag, node)
+  const makeIdentity = (tag: string): SelectorMember => {
+    const kind = String(nodes.get(tag)?.type || '')
+    const chain: string[] = []
+    let via = nodes.get(tag)?.detour || upstreams.get(tag)
+    const seen = new Set<string>([tag])
+    while (via) {
+      if (seen.has(via) || !keys.has(via)) return { tag, kind, key: '', chain: [] }
+      seen.add(via)
+      chain.push(keys.get(via)!)
+      via = nodes.get(via)?.detour || upstreams.get(via)
+    }
+    const builtin = ['block', 'direct'].includes(tag) && nodes.get(tag)?.type === tag
+    return {
+      tag,
+      kind,
+      key: keys.get(tag) || (builtin ? JSON.stringify(['builtin', tag]) : ''),
+      chain,
+    }
+  }
+  const identities = new Map<string, SelectorMember>()
+  const identity = (tag: string): SelectorMember => {
+    const cached = identities.get(tag)
+    if (cached) return cached
+    const member = makeIdentity(tag)
+    identities.set(tag, member)
+    return member
+  }
+  return [...nodes.values()]
+    .filter((n) => n.type === 'selector')
+    .map((n) => ({
+      ...identity(n.tag),
+      members: Array.isArray(n.outbounds) ? n.outbounds.map(identity) : [],
+    }))
+}
+
 export type NodeCatalog = ReturnType<typeof makeNodeCatalog> & {
+  selectionVersion?: number
+  selectors?: SelectorIdentity[] | IndexedSelector[]
+  selectorMembers?: SelectorMember[]
+  runtimeDefaults?: Record<string, string>
+  runtimeDefaultKeys?: Record<string, string>
+  selectionBaseDigest?: string
+  retiredTags?: Record<string, string[]>
   subscriptionVersions?: Record<string, string>
+  subscriptionDependencies?: string[]
   profileDigest?: string
   pending?: boolean
 }

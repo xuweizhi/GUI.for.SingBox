@@ -4,6 +4,9 @@ import { parse } from 'yaml'
 
 import {
   CommitSubscriptionBatch,
+  ConfirmWebSubscriptionWorkflow,
+  type WorkflowPreview,
+  CoreSelectionStamp,
   RefreshSubscriptionUsage,
   UpdateSubscriptionSettings,
 } from '@/bridge/browser/go/bridge/App'
@@ -122,15 +125,20 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     subscribes.value = records
   }
 
-  const reloadFromDisk = (options: { emitChanges?: boolean } = {}) =>
-    withConfigMutation(async () => {
+  const reloadFromDisk = (options: { emitChanges?: boolean; isCurrent?: () => boolean } = {}) => {
+    const active = session
+    const valid = () => active === session && (options.isCurrent?.() ?? true)
+    return withConfigMutation(async () => {
+      if (!valid()) return []
       const data = await readOptionalText(SubscribesFilePath)
+      if (!valid()) return []
       const previous = subscribes.value
       replaceSnapshot(data)
       const ids = changedSubscriptionIds(previous, subscribes.value)
       if (options.emitChanges) eventBus.emit('subscriptionsChange', { ids })
       return ids
     })
+  }
 
   const resolveSubscribeRequestProxy = async (
     requestProxyMode: App.RequestProxyMode,
@@ -138,14 +146,10 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     explicitRequestProxyMode?: App.RequestProxyMode,
   ) => {
     const appSettingsStore = useAppSettingsStore()
-    const mode =
-      requestProxyMode === RequestProxyMode.Global
-        ? appSettingsStore.app.requestProxyMode
-        : requestProxyMode
-    const proxy = await GetRequestProxy(
-      mode,
-      requestProxyMode === RequestProxyMode.Global ? undefined : customProxy,
-    )
+    const global = !requestProxyMode || requestProxyMode === RequestProxyMode.Global
+    const mode = global ? appSettingsStore.app.requestProxyMode : requestProxyMode
+    const proxy = await GetRequestProxy(mode, global ? undefined : customProxy)
+    if (mode === RequestProxyMode.Custom && !proxy) throw new Error('proxyUnavailable')
     if (proxy || explicitRequestProxyMode) return proxy
 
     if (
@@ -379,7 +383,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
             after,
             previous.importedDns,
             s.importedDns,
-            previous.lastDiff?.version,
+            previous.lastDiff,
             sampleID(),
           ),
         }
@@ -430,7 +434,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     const sourcePath = s.type === 'File' ? s.url : undefined
     const previousMetadata = deepClone(s.proxies)
     const previousDns = deepClone(s.importedDns ?? null)
-    const previousVersion = s.lastDiff?.version
+    const previousDiff = s.lastDiff && deepClone(s.lastDiff)
     const previousBody = await readOptionalText(s.path)
     let sourceBody: string | undefined
     const processedBefore =
@@ -462,10 +466,11 @@ export const useSubscribesStore = defineStore('subscribes', () => {
 
     if (s.type === 'Http') {
       const requestProxyMode = options.requestProxyMode ?? s.requestProxyMode
+      const responseHeaders = s.header?.response ?? {}
       const { headers: h, body: b } = await Requests({
-        method: options.requestMethod ?? s.requestMethod,
+        method: options.requestMethod ?? (s.requestMethod || RequestMethod.Get),
         url: options.url ?? s.url,
-        headers: { ...s.header.request, ...options.header?.request },
+        headers: { ...s.header?.request, ...options.header?.request },
         autoTransformBody: false,
         options: {
           Insecure: options.inSecure ?? s.inSecure,
@@ -478,13 +483,13 @@ export const useSubscribesStore = defineStore('subscribes', () => {
           Timeout: options.requestTimeout ?? s.requestTimeout,
         },
       })
-      Object.assign(h, s.header.response, options.header?.response)
+      Object.assign(h, responseHeaders, options.header?.response)
       const usage = usageFromHeader(
         getHeaderValue(options.header?.response ?? {}, 'Subscription-Userinfo') ??
-          getHeaderValue(s.header.response, 'Subscription-Userinfo') ??
+          getHeaderValue(responseHeaders, 'Subscription-Userinfo') ??
           getHeaderValue(h, 'Subscription-Userinfo'),
       )
-      const announcement = readAnnouncement(options.header?.response ?? {}, s.header.response, h)
+      const announcement = readAnnouncement(options.header?.response ?? {}, responseHeaders, h)
       if (announcement !== undefined) {
         s.announcement = announcement
         s.announcementAt = Date.now()
@@ -583,7 +588,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     const fn = new window.AsyncFunction(
       'proxies',
       'subscription',
-      `${s.script}; return await ${PluginTriggerEvent.OnSubscribe}(proxies, subscription)`,
+      `${s.script?.trim() || DefaultSubscribeScript}; return await ${PluginTriggerEvent.OnSubscribe}(proxies, subscription)`,
     ) as (
       proxies: Recordable[],
       subscription: App.Subscription,
@@ -609,7 +614,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       nodes,
       previousDns,
       s.importedDns,
-      previousVersion,
+      previousDiff,
       sampleID(),
     )
     if (s.type === 'File' && s.url === s.path) {
@@ -671,6 +676,15 @@ export const useSubscribesStore = defineStore('subscribes', () => {
       return reported
     })
 
+  const selectionBeforeDownload = async () => {
+    if (!useAppSettingsStore().app.autoRestartKernel) return undefined
+    try {
+      return await CoreSelectionStamp()
+    } catch {
+      return ''
+    }
+  }
+
   const updateSubscribe = async (id: string, options: Partial<App.Subscription> = {}) => {
     const active = session
     const s = subscribes.value.find((v) => v.id === id)
@@ -678,6 +692,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     if (s.disabled) throw s.name + ' Disabled'
     try {
       s.updating = true
+      const startSelection = await selectionBeforeDownload()
       const prepared = await _doUpdateSub(s, options)
       await withConfigMutation(async () => {
         const current = await assertUnchanged(id, prepared)
@@ -692,7 +707,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         if (active !== session) return
         const changed = changedSubscriptionIds([current], [prepared.subscription]).length > 0
         Object.assign(current, prepared.subscription)
-        if (changed) eventBus.emit('subscriptionChange', { id })
+        if (changed) eventBus.emit('subscriptionChange', { id, startSelection })
       })
     } catch (error: any) {
       throw `Failed to update subscription [${s.name}]. Reason: ${error.message || error}`
@@ -705,6 +720,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
   }
 
   const updateSubscribes = async (options: { throwOnFailure?: boolean } = {}) => {
+    const startSelection = await selectionBeforeDownload()
     const active = session
     const prepared = new Map<string, Awaited<ReturnType<typeof _doUpdateSub>>>()
     const update = async (s: App.Subscription) => {
@@ -755,7 +771,11 @@ export const useSubscribesStore = defineStore('subscribes', () => {
           const updated = prepared.get(s.id)
           if (updated) Object.assign(s, updated.subscription, { updating: false })
         })
-        eventBus.emit('subscriptionsChange', { ids: changed })
+        eventBus.emit('subscriptionsChange', {
+          ids: changed,
+          startSelection,
+          deferApply: result.some((v) => !v.ok || !v.value?.ok),
+        })
       })
     const output = result.flatMap((v) => (v.ok && v.value) || [])
     if (options.throwOnFailure) {
@@ -770,10 +790,24 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     requestProxyMode?: App.RequestProxyMode,
     progress?: BatchProgress,
     sessionValid = () => true,
+    workflow?: WorkflowPreview,
   ): Promise<BatchReport> => {
     const started = session
     const isCurrent = () => started === session && sessionValid()
     const revision = resources.versions[SubscribesFilePath]!
+    if (workflow) {
+      if (
+        workflow.executor !== 'web' ||
+        !workflow.token ||
+        workflow.subscriptionRevision !== revision ||
+        !ids.length ||
+        ids.length !== workflow.items.length ||
+        ids.some((id, i) => id !== workflow.items[i]?.id || !!skipReason(getSubscribeById(id)))
+      )
+        throw new Error('workflowConflict')
+      if (!(await ConfirmWebSubscriptionWorkflow(workflow.token)) || !isCurrent())
+        throw new Error('workflowExpired')
+    }
     const report: BatchReport = { batchId: sampleID(), items: [], changedIds: [] }
     const work = new Map<string, App.Subscription>()
     for (const id of new Set(ids)) {
@@ -788,7 +822,11 @@ export const useSubscribesStore = defineStore('subscribes', () => {
     progress?.('preparing', 0, work.size)
     for (const sub of work.values()) sub.updating = true
     try {
+      const startSelection = workflow
+        ? await CoreSelectionStamp().catch(() => '')
+        : await selectionBeforeDownload()
       const active = report.items.filter((item) => work.has(item.id))
+      const plan = new Map(workflow?.items.map((row) => [row.id, row]))
       await asyncPool(5, active, async (item) => {
         let parsing = false
         try {
@@ -798,9 +836,22 @@ export const useSubscribesStore = defineStore('subscribes', () => {
           }
           const original = deepClone(work.get(item.id)!)
           progress?.('fetching', completed, work.size)
+          const planned = plan.get(item.id)
+          const override = planned?.requestMode
+          // Older previews only supplied the resolved mode. Never reactivate
+          // a previous source URL when the subscription follows global settings.
+          const globalCustom =
+            planned?.customProxySource === 'global' ||
+            (!planned?.customProxySource &&
+              (!original.requestProxyMode || original.requestProxyMode === RequestProxyMode.Global))
+          if (planned?.customProxySource === 'subscription' && !original.customProxy?.trim())
+            throw new Error('proxyUnavailable')
           const result = await _doUpdateSub(
             original,
-            { requestProxyMode },
+            {
+              requestProxyMode: override && override !== 'file' ? override : requestProxyMode,
+              customProxy: override === 'custom' && globalCustom ? '' : undefined,
+            },
             {
               onParsing: () => {
                 parsing = true
@@ -854,6 +905,7 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         if (!isCurrent()) return failCommit('session')
         const response = await CommitSubscriptionBatch({
           batchId: report.batchId,
+          ...(workflow ? { workflowToken: workflow.token } : {}),
           revision,
           items: ready.map((item) => requests.get(item.id)!),
         }).catch(() => undefined)
@@ -875,7 +927,10 @@ export const useSubscribesStore = defineStore('subscribes', () => {
         if (report.changedIds.length)
           eventBus.emit('subscriptionsChange', {
             ids: report.changedIds,
-            deferApply: ready.length !== report.items.length,
+            ...(startSelection !== undefined && ready.length === report.items.length
+              ? { startSelection }
+              : {}),
+            deferApply: !!workflow || ready.length !== report.items.length,
           })
       })
       return report

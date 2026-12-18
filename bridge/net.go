@@ -342,7 +342,7 @@ func (a *App) downloadWithContext(parentCtx context.Context, method string, url 
 		writer = io.MultiWriter(file, hash)
 	}
 
-	_, err = io.Copy(writer, reader)
+	err = copyResourceBytes(writer, reader, path)
 	if err != nil {
 		file.Close()
 		return HTTPResult{false, 500, nil, err.Error()}

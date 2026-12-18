@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, ref, useTemplateRef } from 'vue'
+import { computed, ref, useTemplateRef, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { DomainStrategyOptions } from '@/constant/kernel'
@@ -43,7 +43,14 @@ const handleAdd = () => {
   handlerMap[activeKey.value]?.()
 }
 
-defineExpose({ handleAdd })
+defineExpose({
+  handleAdd,
+  editRule: async (id: string) => {
+    activeKey.value = 'rules'
+    await nextTick()
+    rulesConfigRef.value?.editById(id)
+  },
+})
 </script>
 
 <template>
@@ -75,7 +82,7 @@ defineExpose({ handleAdd })
       </div>
     </template>
     <template #servers>
-      <DnsComparison :profile="profile" @select="(id) => model.final = id" />
+      <DnsComparison :profile="profile" @select="(id) => (model.final = id)" />
       <DnsServersConfig
         ref="serversConfigRef"
         v-model="model.servers"

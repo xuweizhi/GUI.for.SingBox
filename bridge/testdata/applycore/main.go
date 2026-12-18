@@ -26,6 +26,12 @@ func main() {
 		os.Exit(1)
 	}
 	var config struct {
+		Outbounds []struct {
+			Type      string
+			Tag       string
+			Outbounds []string
+			Default   string
+		}
 		Mode         string
 		Experimental struct {
 			API struct {
@@ -43,7 +49,23 @@ func main() {
 		os.Exit(3)
 	}
 	http.HandleFunc("/configs", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"mode":"rule"}`) })
-	http.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"proxies":{}}`) })
+	http.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) {
+		proxies := map[string]any{}
+		for _, o := range config.Outbounds {
+			if o.Type != "selector" || len(o.Outbounds) == 0 {
+				continue
+			}
+			now := o.Default
+			if now == "" {
+				now = o.Outbounds[0]
+			}
+			if config.Mode == "wrongSelection" {
+				now = o.Outbounds[len(o.Outbounds)-1]
+			}
+			proxies[o.Tag] = map[string]any{"all": o.Outbounds, "now": now}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"proxies": proxies})
+	})
 	http.HandleFunc("/proxies/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"delay":15}`) })
 	http.HandleFunc("/connections", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"uploadTotal":100,"downloadTotal":200,"connections":[]}`)

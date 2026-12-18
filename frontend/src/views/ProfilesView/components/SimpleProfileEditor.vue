@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { compileServiceDns, isDomainService } from '@/utils/serviceDns'
 import { DefaultOutboundIds } from '@/constant/outbound'
 import { DefaultRouteRule } from '@/constant/profile'
 import {
@@ -34,6 +33,8 @@ import {
   type NodeGroupOutletBehavior,
   type NodeGroupOutletPreProxyOption,
 } from '@/utils'
+import { inspectRulesets } from '@/utils/rulesetReferences'
+import { compileServiceDns, isDomainService } from '@/utils/serviceDns'
 
 const profile = defineModel<App.Profile>({ required: true })
 const emit = defineEmits<{ openAdvancedStep: [step: number] }>()
@@ -76,15 +77,15 @@ const selectedSubscriptionIds = computed({
 const isManagedSubgroupOutbound = (outbound?: App.Outbound): outbound is App.Outbound =>
   Boolean(
     outbound &&
-      outbound.source_node_group &&
-      outbound.source_node_group_role !== 'pre_proxy' &&
-      !outbound.pre_proxy &&
-      !outbound.pre_proxy_override &&
-      !outbound.include &&
-      !outbound.exclude &&
-      outbound.outbounds.length === 1 &&
-      outbound.outbounds[0]?.type === 'NodeGroup' &&
-      outbound.outbounds[0]?.id === outbound.source_node_group,
+    outbound.source_node_group &&
+    outbound.source_node_group_role !== 'pre_proxy' &&
+    !outbound.pre_proxy &&
+    !outbound.pre_proxy_override &&
+    !outbound.include &&
+    !outbound.exclude &&
+    outbound.outbounds.length === 1 &&
+    outbound.outbounds[0]?.type === 'NodeGroup' &&
+    outbound.outbounds[0]?.id === outbound.source_node_group,
   )
 
 const getPrimarySubgroupMembers = (primary?: App.Outbound) => {
@@ -253,7 +254,8 @@ const primaryPreProxyGroupOptions = computed(() =>
     .filter(
       (group) =>
         group.id !== primaryOutbound.value?.source_node_group &&
-        (group.id === primaryPreProxyGroupId.value || !selectedNodeGroupIds.value.includes(group.id)),
+        (group.id === primaryPreProxyGroupId.value ||
+          !selectedNodeGroupIds.value.includes(group.id)),
     )
     .map((group) => ({ label: group.name, value: group.id })),
 )
@@ -519,6 +521,7 @@ const removeRuleById = (ruleId: string) => {
 }
 
 const handleCleanupUnused = () => {
+  if (inspectRulesets(profile.value).uncertain) return message.warn('profileSimple.rulesetBlocked')
   const removedRulesets = pruneUnusedProfileRulesets(profile.value)
   const removedOutlets = pruneUnusedNodeGroupOutlets(profile.value)
   const total = removedRulesets.length + removedOutlets.length
@@ -735,14 +738,14 @@ const confirmAddServiceRule = () => {
   let selectedPreProxyGroup: App.NodeGroup | undefined
   const reuseCustomPreProxyOutlet = Boolean(
     addRuleTargetType.value === 'nodeGroup' &&
-      editingCustomPreProxyOutletId.value &&
-      addRulePreProxyMode.value === 'inherit' &&
-      profile.value.outbounds.find((o) => o.id === editingCustomPreProxyOutletId.value)
-        ?.source_node_group === addRuleNodeGroupId.value &&
-      (profile.value.outbounds.find((o) => o.id === editingCustomPreProxyOutletId.value)?.type ===
-      Outbound.Urltest
-        ? 'auto'
-        : 'manual') === addRuleBehavior.value,
+    editingCustomPreProxyOutletId.value &&
+    addRulePreProxyMode.value === 'inherit' &&
+    profile.value.outbounds.find((o) => o.id === editingCustomPreProxyOutletId.value)
+      ?.source_node_group === addRuleNodeGroupId.value &&
+    (profile.value.outbounds.find((o) => o.id === editingCustomPreProxyOutletId.value)?.type ===
+    Outbound.Urltest
+      ? 'auto'
+      : 'manual') === addRuleBehavior.value,
   )
   if (addRuleTargetType.value === 'nodeGroup' && !reuseCustomPreProxyOutlet) {
     selectedNodeGroup = nodeGroupsStore.getNodeGroupById(addRuleNodeGroupId.value)
@@ -803,8 +806,7 @@ const confirmAddServiceRule = () => {
       preProxy = { mode: 'none' }
     } else if (
       selectedPreProxyGroup &&
-      (addRulePreProxyMode.value === 'replace-group' ||
-        addRulePreProxyMode.value === 'stack-group')
+      (addRulePreProxyMode.value === 'replace-group' || addRulePreProxyMode.value === 'stack-group')
     ) {
       preProxy = {
         mode: addRulePreProxyMode.value,
@@ -930,17 +932,9 @@ const handleSelectDnsPreset = (preset: App.DnsPreset) => {
               @click="togglePrimarySubgroupBehavior(item.groupId)"
             >
               <span>{{ item.name }}</span>
-              <Tag
-                size="small"
-                :color="item.behavior === 'auto' ? 'blue' : 'green'"
-                class="ml-6"
-              >
+              <Tag size="small" :color="item.behavior === 'auto' ? 'blue' : 'green'" class="ml-6">
                 {{
-                  t(
-                    item.behavior === 'auto'
-                      ? 'nodeGroups.outletAuto'
-                      : 'nodeGroups.outletManual',
-                  )
+                  t(item.behavior === 'auto' ? 'nodeGroups.outletAuto' : 'nodeGroups.outletManual')
                 }}
               </Tag>
             </Button>
@@ -1337,7 +1331,9 @@ const handleSelectDnsPreset = (preset: App.DnsPreset) => {
   background: var(--surface-bg);
   color: inherit;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
 
   &:hover {
     border-color: var(--primary-color);

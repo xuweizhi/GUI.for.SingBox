@@ -19,7 +19,7 @@ function params(node: Recordable | undefined) {
     ),
   )
 }
-function hasChanges(diff: App.SubscriptionDiff) {
+export function hasChanges(diff: App.SubscriptionDiff) {
   return Boolean(
     diff.added.length ||
     diff.removed.length ||
@@ -37,7 +37,7 @@ export function diffSubscription(
   cache: Recordable[],
   oldDns: unknown,
   newDns: unknown,
-  previousVersion: string | undefined,
+  previous: string | App.SubscriptionDiff | undefined,
   version: string,
 ): App.SubscriptionDiff {
   const a = new Map(before.map((node, i) => [node.id, i]))
@@ -67,8 +67,21 @@ export function diffSubscription(
       if (renamed) diff.alsoRenamed.push(node.id)
     } else if (renamed) diff.renamed.push(node.id)
   })
-  if (previousVersion && !hasChanges(diff)) diff.version = previousVersion
+  const previousVersion = typeof previous === 'string' ? previous : previous?.version
+  if (previousVersion && !hasChanges(diff)) {
+    diff.version = previousVersion
+    if (typeof previous === 'object' && (previous.versionChanged || hasChanges(previous)))
+      diff.versionChanged = true
+  }
   return diff
+}
+
+export function isPendingVersion(diff: App.SubscriptionDiff | undefined, installed?: string) {
+  return (
+    !!diff?.version &&
+    diff.version !== installed &&
+    !!(installed || diff.versionChanged || hasChanges(diff))
+  )
 }
 
 export function changedSubscriptionIds(previous: App.Subscription[], next: App.Subscription[]) {
@@ -93,8 +106,7 @@ export function changedSubscriptionIds(previous: App.Subscription[], next: App.S
     if (
       shape(prev) === shape(item) &&
       (item.lastDiff
-        ? item.lastDiff.version === prev.lastDiff?.version ||
-          (!prev.lastDiff?.version && !hasChanges(item.lastDiff))
+        ? !isPendingVersion(item.lastDiff, prev.lastDiff?.version)
         : item.updateTime === prev.updateTime)
     )
       ids.delete(item.id)

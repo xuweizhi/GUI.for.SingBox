@@ -4,6 +4,9 @@ import { computed, ref, toRaw } from 'vue'
 import type { CoreApiLogsData } from '@/types/kernel'
 
 interface TaskLogRecord<T = any> {
+  operationId?: string
+  summary?: import('@/bridge/app').SubscriptionOutcome
+  application?: import('@/bridge/app').SubscriptionApplication
   id?: string
   name: string
   startTime: number

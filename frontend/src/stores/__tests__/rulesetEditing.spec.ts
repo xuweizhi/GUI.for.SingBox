@@ -10,7 +10,12 @@ const mocks = vi.hoisted(() => ({
   http: vi.fn(),
   error: vi.fn(),
 }))
+vi.mock('@/lang', () => ({ default: { global: { t: (key: string) => key } } }))
 vi.mock('@/bridge', () => ({
+  AbsolutePath: vi.fn(async (name: string) =>
+    name.startsWith('/') ? name : '/app/' + name.replace(/^\.\//, ''),
+  ),
+  FileSHA256: vi.fn(async () => 'a'.repeat(64)),
   FileExists: vi.fn(async (path: string) => mocks.files.has(path)),
   ReadFile: vi.fn(async (path: string) => {
     if (!mocks.files.has(path)) throw new Error('missing')
@@ -60,7 +65,9 @@ vi.mock('@/stores/profiles', () => ({ useProfilesStore: vi.fn() }))
 vi.mock('@/stores', async () => ({
   useRulesetsStore: (await import('@/stores/rulesets')).useRulesetsStore,
 }))
+import { WriteFile, Download, RemoveFile, CopyFile } from '@/bridge'
 import { RulesetsFilePath } from '@/constant/app'
+import { useResourceVersions } from '@/stores/resourceVersions'
 import { useRulesetsStore } from '@/stores/rulesets'
 import RulesetView from '@/views/RulesetsView/components/RulesetView.vue'
 
@@ -90,6 +97,29 @@ beforeEach(() => {
   mocks.files.set(path, original)
   mocks.files.set(RulesetsFilePath, JSON.stringify([makeRule()]))
 })
+
+it.each(['./' + path, '/app/' + path])(
+  'validates the local SRS in place for %s',
+  async (source) => {
+    const store = useRulesetsStore()
+    const input = { ...makeRule('File'), format: 'binary' as const, url: source }
+    store.rulesets.push(input)
+    useResourceVersions().track(RulesetsFilePath, JSON.stringify([input]))
+    vi.mocked(WriteFile).mockResolvedValueOnce(undefined!)
+    await store.updateRuleset('rules')
+    expect(CopyFile).not.toHaveBeenCalled()
+    expect(WriteFile).toHaveBeenCalledWith(
+      path,
+      '',
+      expect.objectContaining({
+        SourceDigest: 'a'.repeat(64),
+        ExpectedSHA256: 'a'.repeat(64),
+        SourceStage: undefined,
+      }),
+    )
+    expect(store.rulesets[0]?.updateTime).toBeGreaterThan(0)
+  },
+)
 
 it.each(['Http', 'File'] as const)(
   'saves %s source edits without downloading over them',
@@ -158,8 +188,46 @@ it('serializes additions at the configured path without downgrading the ruleset'
     store.appendRules('direct', [{ domain: 'second.example' }]),
   ])
   expect(JSON.parse(mocks.files.get(path)!)).toEqual({
-    version: 4, rules: [{ domain: ['old.example', 'first.example', 'second.example'] }],
+    version: 4,
+    rules: [{ domain: ['old.example', 'first.example', 'second.example'] }],
   })
   expect(store.rulesets[0]?.count).toBe(3)
   expect(mocks.files.has('data/rulesets/direct.json')).toBe(false)
 })
+
+it.each(['Http', 'File'] as const)(
+  'publishes a %s binary update only after verification',
+  async (type) => {
+    const store = useRulesetsStore()
+    const input = {
+      ...makeRule(type),
+      format: 'binary' as const,
+      url: type === 'Http' ? 'https://example.test/srs' : path,
+      updateTime: 9,
+    }
+    store.rulesets.push(input)
+    useResourceVersions().track(RulesetsFilePath, JSON.stringify([input]))
+    vi.mocked(WriteFile).mockRejectedValueOnce(new Error('SRS_INVALID: damaged'))
+    await expect(store.updateRuleset('rules')).rejects.toThrow('rulesets.SRS_INVALID')
+    expect(store.rulesets[0]).toMatchObject({ updateTime: 9, updating: false })
+    expect(mocks.emit).not.toHaveBeenCalled()
+    const expected = expect.objectContaining({
+      SourceDigest: 'a'.repeat(64),
+      ExpectedSHA256: 'a'.repeat(64),
+      SourceStage: type === 'File' ? undefined : expect.stringMatching(/^[0-9a-f]{64}$/),
+    })
+    expect(WriteFile).toHaveBeenCalledWith(path, '', expected)
+    expect(mocks.files.get(path)).toBe(original)
+    if (type === 'Http') {
+      expect(Download).toHaveBeenCalledOnce()
+      expect(RemoveFile).toHaveBeenCalledWith(vi.mocked(Download).mock.calls[0]![1])
+    } else {
+      expect(Download).not.toHaveBeenCalled()
+      expect(RemoveFile).not.toHaveBeenCalled()
+    }
+    vi.mocked(WriteFile).mockResolvedValueOnce(undefined!)
+    await store.updateRuleset('rules')
+    expect(store.rulesets[0]?.updateTime).toBeGreaterThan(9)
+    expect(mocks.emit).toHaveBeenCalledExactlyOnceWith('rulesetChange', { id: 'rules' })
+  },
+)

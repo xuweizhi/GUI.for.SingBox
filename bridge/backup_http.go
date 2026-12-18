@@ -318,6 +318,9 @@ func (a *App) restorePortableData(root, stage string) error {
 		return err
 	}
 	worker := a.taskWorker()
+	if _, err := readWorkflows(filepath.Join(root, workflowFileName)); err != nil {
+		return err
+	}
 	// Drain already scheduled runs before installing a different set of tasks.
 	worker.reloadMu.Lock()
 	worker.mu.Lock()

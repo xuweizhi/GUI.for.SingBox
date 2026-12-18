@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -58,10 +59,31 @@ func checkFileRevision(path, expected string) error {
 }
 
 func (a *App) WriteFile(path string, content string, options IOOptions) (result FlagResult) {
+	return a.writeFileContext(a.Ctx, path, content, options)
+}
+func (a *App) writeFileContext(ctx context.Context, path, content string, options IOOptions) (result FlagResult) {
+	var verified *srsCandidate
+	if options.SourceStage != "" || options.SourceDigest != "" {
+		if content != "" {
+			return FlagResult{false, errSRSInvalid.Error()}
+		}
+		candidate, err := stageSRSRequest(resolvePath(path), options)
+		if err != nil {
+			return FlagResult{false, err.Error()}
+		}
+		defer candidate.close()
+		if err := candidate.validate(ctx); err != nil {
+			return FlagResult{false, err.Error()}
+		}
+		verified = candidate
+	}
 	log.Printf("WriteFile [%s %s]: %s", options.Mode, options.Range, path)
 	dataMutationMu.Lock()
 	defer dataMutationMu.Unlock()
 
+	if verified != nil && ctx != nil && ctx.Err() != nil {
+		return FlagResult{false, ctx.Err().Error()}
+	}
 	fullPath := resolvePath(path)
 	if fullPath == resolvePath("data/user.yaml") {
 		defer func() {
@@ -96,7 +118,7 @@ func (a *App) WriteFile(path string, content string, options IOOptions) (result 
 
 	if fullPath != resolvePath(profilesFilePath) && len(options.Related) == 1 &&
 		(options.Related[0].Path == rulesetsFilePath || options.Related[0].Path == pluginsFilePath) {
-		if err := commitResourceSource(fullPath, data, options); err != nil {
+		if err := commitResourceSource(fullPath, data, options, verified); err != nil {
 			return FlagResult{false, err.Error()}
 		}
 		return FlagResult{true, "Success"}
@@ -284,7 +306,7 @@ func (a *App) CopyFile(src string, dst string) FlagResult {
 		}
 	}()
 
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
+	if err := copyResourceBytes(dstFile, srcFile, dstPath); err != nil {
 		_ = dstFile.Close()
 		return FlagResult{false, err.Error()}
 	}

@@ -117,6 +117,10 @@ export const DefaultInboundDirect = (): NonNullable<App.Inbound['direct']> => ({
   network: '',
 })
 
+export const TunDNSModeOptions = [
+  { value: '', label: 'kernel.inbounds.tun.dnsDefault' },
+  ...(['disabled', 'native', 'hijack'] as const).map((value) => ({ value, label: value })),
+]
 export const DefaultInboundTun = (): NonNullable<App.Inbound['tun']> => ({
   interface_name: '',
   address: ['172.18.0.1/30', 'fdfe:dcba:9876::1/126'],

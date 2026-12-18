@@ -23,9 +23,10 @@ type subscriptionBatchItem struct {
 	Fields   map[string]any `json:"fields"`
 }
 type subscriptionBatchRequest struct {
-	BatchID  string                  `json:"batchId"`
-	Revision string                  `json:"revision"`
-	Items    []subscriptionBatchItem `json:"items"`
+	WorkflowToken string                  `json:"workflowToken,omitempty"`
+	BatchID       string                  `json:"batchId"`
+	Revision      string                  `json:"revision"`
+	Items         []subscriptionBatchItem `json:"items"`
 }
 type subscriptionBatchResult struct {
 	OK       bool                         `json:"ok"`
@@ -100,12 +101,15 @@ func applyBatchFields(item subscriptionBatchItem, raw map[string]any, nodes []ma
 }
 
 func commitSubscriptionBatch(req subscriptionBatchRequest) subscriptionBatchResult {
+	dataMutationMu.Lock()
+	defer dataMutationMu.Unlock()
+	return commitSubscriptionBatchLocked(req, nil)
+}
+func commitSubscriptionBatchLocked(req subscriptionBatchRequest, canCommit func() bool) subscriptionBatchResult {
 	failure := func(code string) subscriptionBatchResult { return subscriptionBatchResult{Code: code} }
 	if len(req.Items) == 0 || req.Revision == "" || req.BatchID == "" || len(req.BatchID) > 128 {
 		return failure("invalid")
 	}
-	dataMutationMu.Lock()
-	defer dataMutationMu.Unlock()
 	metadata := resolvePath(subscribesFilePath)
 	content, err := os.ReadFile(metadata)
 	if err != nil || digestBytes(content) != req.Revision {
@@ -198,6 +202,11 @@ func commitSubscriptionBatch(req subscriptionBatchRequest) subscriptionBatchResu
 	updated, err := yaml.Marshal(records)
 	if err != nil {
 		return failure("invalid")
+	}
+	// The writer lock and preparation can both take time. Cancellation wins
+	// until the first write, then the entire commit or rollback must finish.
+	if canCommit != nil && !canCommit() {
+		return failure("conflict")
 	}
 	if err = commitFileUpdates(files, func() error { return atomicWriteFile(metadata, updated, 0600) }); err != nil {
 		var joined interface{ Unwrap() []error }

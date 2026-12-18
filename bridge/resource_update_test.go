@@ -37,24 +37,26 @@ func TestResourceUpdateChecksBothRevisions(t *testing.T) {
 func TestBinaryRulesetRejectsChangedStage(t *testing.T) {
 	backendFixtureBase(t)
 	const path = "data/rulesets/r.srs"
-	const metadata = "- id: r\n  type: Http\n  path: " + path + "\n"
+	binary := fixtureSRS(t)
+	seedSRSReader(t, "exit 0")
+	const metadata = "- id: r\n  type: Http\n  format: binary\n  path: " + path + "\n"
 	const next = metadata + "  updateTime: 1000\n"
 	stage := strings.Repeat("a", 64)
 	backendFixtureWrite(t, path, "initial")
 	backendFixtureWrite(t, rulesetsFilePath, metadata)
 	opts := IOOptions{Mode: Text, ExpectedSHA256: digestBytes([]byte("initial")), ExpectedRevisions: map[string]string{rulesetsFilePath: digestBytes([]byte(metadata))},
-		Related: []RelatedConfigFile{{Path: rulesetsFilePath, Content: next}}, SourceStage: stage, SourceDigest: digestBytes([]byte("binary"))}
+		Related: []RelatedConfigFile{{Path: rulesetsFilePath, Content: next}}, SourceStage: stage, SourceDigest: digestBytes([]byte(binary))}
 	staged := path + ".update-" + stage
 	app := NewApp()
 	backendFixtureWrite(t, staged, "changed")
 	if app.WriteFile(path, "", opts).Flag || backendFixtureRead(t, path) != "initial" || backendFixtureRead(t, rulesetsFilePath) != metadata {
 		t.Fatal("accepted changed stage")
 	}
-	backendFixtureWrite(t, staged, "binary")
+	backendFixtureWrite(t, staged, binary)
 	if res := app.WriteFile(path, "", opts); !res.Flag {
 		t.Fatal(res.Data)
 	}
-	if backendFixtureRead(t, path) != "binary" || backendFixtureRead(t, rulesetsFilePath) != next {
+	if backendFixtureRead(t, path) != binary || backendFixtureRead(t, rulesetsFilePath) != next {
 		t.Fatal("inconsistent ruleset")
 	}
 }

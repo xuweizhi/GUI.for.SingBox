@@ -7,8 +7,10 @@ const mocks = vi.hoisted(() => ({
   autoRestart: false,
   handlers: new Map<string, (value: any) => void>(),
   groups: [] as App.NodeGroup[],
+  sources: [] as App.Subscription[],
   plugins: [] as { disabled: boolean; triggers: string[] }[],
   apply: vi.fn(),
+  discard: vi.fn().mockResolvedValue(undefined),
   check: vi.fn(),
   start: vi.fn(),
   probe: vi.fn(),
@@ -33,7 +35,11 @@ vi.mock('@/api/kernel', () => ({
   destroyWebsocket: vi.fn(),
   probeApiAvailability: mocks.probe,
 }))
+vi.mock('@/utils/selectionReview', () => ({
+  reviewSelections: vi.fn().mockResolvedValue(undefined),
+}))
 vi.mock('@/bridge', () => ({
+  DiscardSelectionPreview: mocks.discard,
   CoreApplySnapshot: vi.fn().mockResolvedValue({ pid: 123 }),
   ApplyCoreCandidate: mocks.apply,
   ReadCoreLog: vi.fn().mockResolvedValue(''),
@@ -65,7 +71,7 @@ vi.mock('@/stores', () => ({
     getProfileById: () => mocks.profile,
   }),
   useNodeGroupsStore: () => ({ nodeGroups: mocks.groups }),
-  useSubscribesStore: () => ({ subscribes: [] }),
+  useSubscribesStore: () => ({ subscribes: mocks.sources }),
   useRulesetsStore: () => ({ rulesets: [] }),
   useLogsStore: () => ({
     clearKernelLog: vi.fn(),
@@ -119,6 +125,7 @@ describe('kernel staged configuration integration', () => {
     mocks.autoRestart = false
     mocks.handlers.clear()
     mocks.groups.splice(0)
+    mocks.sources.splice(0)
     mocks.plugins.splice(0)
     vi.mocked(getConfigs)
       .mockReset()
@@ -281,6 +288,52 @@ describe('kernel staged configuration integration', () => {
     expect(CoreApplySnapshot).not.toHaveBeenCalled()
   })
 
+  it.each(['pending', 'unchanged', 'applied'])(
+    'separates a %s workflow result from a verified switch',
+    async (state) => {
+      mocks.autoRestart = true
+      mocks.profile.outbounds = [
+        { outbounds: [{ type: 'Subscription', id: 's' }] },
+      ] as App.Outbound[]
+      const store = useKernelApiStore()
+      store.running = true
+      store.pid = 123
+      mocks.handlers.get('subscriptionsChange')!({
+        ids: ['s'],
+        deferApply: true,
+        startSelection: 'before',
+      })
+      await nextTick()
+      expect(await store.applyWorkflowChanges(999, ['s'])).toBe(false)
+      expect(mocks.apply).not.toHaveBeenCalled()
+      mocks.apply.mockResolvedValueOnce({ state, pid: state === 'applied' ? 234 : 123 })
+      expect(await store.applyWorkflowChanges(123, ['s'])).toBe(state === 'pending' ? false : state)
+      expect(mocks.apply).toHaveBeenCalledTimes(1)
+      expect(mocks.apply.mock.calls[0]![6]).toMatchObject({
+        subscription: true,
+        startSelection: 'before',
+      })
+    },
+  )
+
+  it('checks versions after multiple workflow saves without restarting or replacing the websocket', async () => {
+    mocks.autoRestart = true
+    mocks.profile.outbounds = [{ outbounds: [{ type: 'Subscription', id: 's' }] }] as App.Outbound[]
+    mocks.sources.push({
+      id: 's',
+      lastDiff: { version: 'pending', versionChanged: true },
+    } as App.Subscription)
+    const store = useKernelApiStore()
+    store.running = true
+    store.pid = 123
+    await store.syncManagedCore(true)
+    await nextTick()
+    expect(store.selectionPending).toBe(true)
+    expect(store.needRestart).toBe(true)
+    expect(CoreApplySnapshot).not.toHaveBeenCalled()
+    expect(destroyWebsocket).not.toHaveBeenCalled()
+  })
+
   it('keeps relevant save-only changes pending without restarting', async () => {
     mocks.autoRestart = true
     mocks.profile.outbounds = [{ outbounds: [{ type: 'Subscription', id: 's' }] }] as App.Outbound[]
@@ -391,6 +444,44 @@ describe('kernel staged configuration integration', () => {
     )
   })
 
+  it.each(['missing', 'legacy', 'outdated', 'current'])(
+    'rebuilds a pending review after reconnecting with a %s catalog',
+    async (mode) => {
+      mocks.autoRestart = true
+      mocks.profile.outbounds = [
+        { outbounds: [{ type: 'Subscription', id: 'source' }] },
+      ] as App.Profile['outbounds']
+      mocks.sources.push({
+        id: 'source',
+        proxies: [],
+        lastDiff: {
+          version: 'v2',
+          versionChanged: true,
+          added: [],
+          changed: [],
+          renamed: [],
+          removed: [],
+          alsoRenamed: [],
+          dns: false,
+          reordered: false,
+        },
+      } as unknown as App.Subscription)
+      const catalog = {
+        ...makeNodeCatalog('{}', 'profile', new Map()),
+        subscriptionVersions:
+          mode === 'legacy' ? undefined : { source: mode === 'current' ? 'v2' : 'v1' },
+      }
+      vi.mocked(ReadFile)
+        .mockResolvedValueOnce('{}')
+        .mockResolvedValueOnce(mode === 'missing' ? '' : JSON.stringify(catalog))
+      const store = useKernelApiStore()
+      await store.initCoreState()
+      expect(store.needRestart).toBe(mode !== 'current')
+      expect(store.selectionPending).toBe(mode !== 'current')
+      expect(mocks.apply).not.toHaveBeenCalled()
+    },
+  )
+
   it('annotates the final plugin configuration while keeping the active config untouched on check failure', async () => {
     vi.mocked(FindOwnedCore).mockResolvedValueOnce(0)
     mocks.beforeStart.mockResolvedValue({
@@ -427,6 +518,22 @@ describe('kernel staged configuration integration', () => {
     expect(store.running).toBe(true)
     expect(store.restarting).toBe(false)
   })
+  it('cancels a manual selection by its token without deleting a replacement by name', async () => {
+    const store = useKernelApiStore()
+    store.running = true
+    store.pid = 123
+    mocks.apply.mockResolvedValueOnce({
+      state: 'pending',
+      pid: 123,
+      review: { token: 'once', groups: [] },
+    })
+    await store.restartCore()
+    expect(mocks.discard).toHaveBeenCalledWith(mocks.apply.mock.calls[0]![1], 'once')
+    expect(mocks.remove).not.toHaveBeenCalled()
+    expect(store.pid).toBe(123)
+    expect(store.selectionPending).toBe(true)
+  })
+
   it('validates and generates once before stopping the old core', async () => {
     const store = useKernelApiStore()
     store.running = true

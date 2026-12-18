@@ -32,18 +32,20 @@ export async function generateForWorker(input: GenerationInput) {
       return caches[path]!
     },
   })
+  const dependencies = subscriptions
+    .filter((sub) => profileUsesSubscription(profile, sub.id, groups))
+    .map((sub) => sub.id)
   return {
     text,
     catalog: {
       ...catalog,
+      subscriptionDependencies: dependencies,
       subscriptionVersions: Object.fromEntries(
         subscriptions
           .filter((sub) => sub.lastDiff?.version)
           .map((sub) => [sub.id, sub.lastDiff!.version]),
       ),
     },
-    dependencies: subscriptions
-      .filter((sub) => profileUsesSubscription(profile, sub.id, groups))
-      .map((sub) => sub.id),
+    dependencies,
   }
 }
